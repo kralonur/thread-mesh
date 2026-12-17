@@ -36,6 +36,9 @@ prefilled from the OTBR integration when there is one.
 - **Thread signal**, one per device: the weaker direction of a child's link to its
   parent, or a router's weakest router link. Matter devices get it on their existing
   device; others get a device of their own.
+- **Signal from …** (optional, *Signal sensor for every link direction* in the
+  options): one RSSI sensor per direction of every link, on the receiving device, with
+  link quality and frame error rate as attributes. Gives each link its own history.
 
 ## Card
 

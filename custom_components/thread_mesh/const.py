@@ -4,4 +4,5 @@ DOMAIN = "thread_mesh"
 CONF_URL = "url"
 CONF_INTERVAL = "interval"
 CONF_MATTER = "matter"
+CONF_LINKS = "link_sensors"
 DEFAULT_INTERVAL = 5

@@ -101,7 +101,12 @@ async def main() -> None:
         assert result["type"] == "form", result
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"],
-            {"url": f"http://127.0.0.1:{port}/", "interval": 5, "matter": False},
+            {
+                "url": f"http://127.0.0.1:{port}/",
+                "interval": 5,
+                "matter": False,
+                "link_sensors": True,
+            },
         )
         assert result["type"] == "create_entry", result
         assert result["title"] == "test-net"
@@ -118,8 +123,17 @@ async def main() -> None:
             registry.async_get_entity_id("sensor", "thread_mesh", "0200000000000021_signal")
         ]
         assert child.state == "-71", child.state
+        links = [e for e in registry.entities.values() if e.unique_id.endswith("_rssi")]
+        assert len(links) == 5, [e.unique_id for e in links]
+        heard = states[
+            registry.async_get_entity_id(
+                "sensor", "thread_mesh", "0200000000000005_8200000000000013_rssi"
+            )
+        ]
+        assert heard.state == "-90", heard.state
+        assert heard.attributes["link_quality"] == 2, heard.attributes
         assert app.state["actions"] == {} and app.state["diags"] == {}, "tasks not cleaned up"
-        print("smoke ok:", network.entity_id, network.state, child.entity_id, child.state)
+        print("smoke ok:", network.state, child.state, heard.entity_id, heard.state)
         await hass.async_stop(force=True)
     await runner.cleanup()
 

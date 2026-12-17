@@ -7,7 +7,11 @@
         "data": {
           "url": "Border router URL",
           "interval": "Polling interval",
-          "matter": "Also read Matter neighbor tables"
+          "matter": "Also read Matter neighbor tables",
+          "link_sensors": "Signal sensor for every link direction"
+        },
+        "data_description": {
+          "link_sensors": "Adds one RSSI sensor per direction of every link, so each link has its own history."
         }
       }
     },
@@ -23,15 +27,26 @@
       "init": {
         "data": {
           "interval": "Polling interval",
-          "matter": "Also read Matter neighbor tables"
+          "matter": "Also read Matter neighbor tables",
+          "link_sensors": "Signal sensor for every link direction"
+        },
+        "data_description": {
+          "link_sensors": "Adds one RSSI sensor per direction of every link, so each link has its own history."
         }
       }
     }
   },
   "entity": {
     "sensor": {
-      "network": { "name": "Thread devices" },
-      "signal": { "name": "Thread signal" }
+      "network": {
+        "name": "Thread devices"
+      },
+      "signal": {
+        "name": "Thread signal"
+      },
+      "link_rssi": {
+        "name": "Signal from {peer}"
+      }
     }
   }
 }

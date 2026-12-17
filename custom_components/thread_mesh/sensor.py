@@ -8,7 +8,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import CONF_LINKS, DOMAIN
 from .coordinator import MeshCoordinator, MeshData
 from .mesh import Link, display_name, serialize, weakest
 
@@ -21,22 +21,49 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
-    known: set[str] = set()
+    link_sensors = entry.options.get(CONF_LINKS, False)
+    known: set = set()
 
     @callback
     def discover() -> None:
-        new = [
-            NodeSignal(coordinator, ext)
-            for ext in coordinator.data.nodes
-            if ext not in known and ext != coordinator.data.border_router
-        ]
-        known.update(sensor.ext for sensor in new)
+        data = coordinator.data
+        new: list[SensorEntity] = []
+        for ext in data.nodes:
+            if ext not in known and ext != data.border_router:
+                known.add(ext)
+                new.append(NodeSignal(coordinator, ext))
+        if link_sensors:
+            for link in data.links:
+                for observer, peer in ((link.a, link.b), (link.b, link.a)):
+                    side = link.sides.get(observer)
+                    key = (observer, peer)
+                    if side and side.rssi is not None and key not in known:
+                        known.add(key)
+                        new.append(LinkSignal(coordinator, observer, peer))
         if new:
             async_add_entities(new)
 
     async_add_entities([NetworkSensor(coordinator)])
     discover()
     entry.async_on_unload(coordinator.async_add_listener(discover))
+
+
+def _device_info(coordinator: MeshCoordinator, ext: str) -> dict:
+    """Attach to the Matter device when there is one, else to our own device."""
+    node = coordinator.data.nodes[ext]
+    if node.device_id:
+        return {"device_entry": dr.async_get(coordinator.hass).async_get(node.device_id)}
+    if ext == coordinator.data.border_router:
+        return {
+            "_attr_device_info": dr.DeviceInfo(
+                identifiers={(DOMAIN, coordinator.config_entry.unique_id)}
+            )
+        }
+    return {
+        "_attr_device_info": dr.DeviceInfo(
+            identifiers={(DOMAIN, ext)}, name=display_name(node), model=node.vendor
+        )
+    }
 
 
 def node_signal(data: MeshData, ext: str) -> tuple[int | None, Link | None]:
@@ -97,16 +124,9 @@ class NodeSignal(CoordinatorEntity[MeshCoordinator], SensorEntity):
     def __init__(self, coordinator: MeshCoordinator, ext: str) -> None:
         super().__init__(coordinator)
         self.ext = ext
-        node = coordinator.data.nodes[ext]
         self._attr_unique_id = f"{ext}_signal"
-        if node.device_id:
-            self.device_entry = dr.async_get(coordinator.hass).async_get(node.device_id)
-        else:
-            self._attr_device_info = dr.DeviceInfo(
-                identifiers={(DOMAIN, ext)},
-                name=display_name(node),
-                model=node.vendor,
-            )
+        for name, value in _device_info(coordinator, ext).items():
+            setattr(self, name, value)
 
     @property
     def available(self) -> bool:
@@ -131,4 +151,46 @@ class NodeSignal(CoordinatorEntity[MeshCoordinator], SensorEntity):
             "rloc16": None if node.rloc16 is None else f"0x{node.rloc16:04x}",
             "router_id": node.router_id,
             "peer": peer,
+        }
+
+
+class LinkSignal(CoordinatorEntity[MeshCoordinator], SensorEntity):
+    """How one device hears one neighbor: a stable history per link direction."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "link_rssi"
+    _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
+    _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator: MeshCoordinator, observer: str, peer: str) -> None:
+        super().__init__(coordinator)
+        self.observer = observer
+        self.peer = peer
+        nodes = coordinator.data.nodes
+        self._attr_unique_id = f"{observer}_{peer}_rssi"
+        self._attr_translation_placeholders = {
+            "peer": display_name(nodes[peer]) if peer in nodes else peer[-4:]
+        }
+        for name, value in _device_info(coordinator, observer).items():
+            setattr(self, name, value)
+
+    def _side(self):
+        for link in self.coordinator.data.links:
+            if {link.a, link.b} == {self.observer, self.peer}:
+                return link.sides.get(self.observer)
+        return None
+
+    @property
+    def native_value(self) -> int | None:
+        side = self._side()
+        return side.rssi if side else None
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        side = self._side()
+        return {
+            "peer_extended_address": self.peer,
+            "link_quality": side.lq if side else None,
+            "frame_error_rate": side.error_rate if side else None,
         }
