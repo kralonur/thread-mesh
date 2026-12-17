@@ -75,6 +75,8 @@ class Node:
     matter_status: str | None = None
     otbr_status: str | None = None
     border_router: bool = False
+    # Destination router ID -> advertised cost, local two-way LQ and optional relay.
+    routes: dict[int, dict[str, int]] = field(default_factory=dict)
 
     @property
     def router_id(self) -> int | None:
@@ -102,6 +104,7 @@ class MatterInfo:
     role: str | None
     neighbors: list[dict] | None
     status: str
+    routes: list[dict] | None = None
 
 
 class Mesh:
@@ -189,10 +192,18 @@ class Mesh:
         own_id = node.router_id
         for route in (diag.get("route") or {}).get("routeData") or ():
             rid = route.get("routeId")
-            lq_in = _lq(route.get("linkQualityIn"))
-            if type(rid) is not int or rid == own_id or not lq_in:
+            if type(rid) is not int or not 0 <= rid < 63 or rid == own_id:
                 continue
-            self._route_lq.append((ext, rid, lq_in, _lq(route.get("linkQualityOut"))))
+            lq_in = _lq(route.get("linkQualityIn"))
+            lq_out = _lq(route.get("linkQualityOut"))
+            entry = node.routes.setdefault(rid, {})
+            cost = route.get("routeCost")
+            if type(cost) is int and 0 <= cost <= 127:
+                entry["cost"] = cost  # Zero means unreachable, not free.
+            if lq_in is not None and lq_out is not None:
+                entry["lq"] = min(lq_in, lq_out)
+            if lq_in:
+                self._route_lq.append((ext, rid, lq_in, lq_out))
 
         table = diag.get("childTable")
         if isinstance(table, list):
@@ -212,6 +223,20 @@ class Mesh:
                 node.role = info.role
         if node.rloc16 is None:
             self._set_rloc(node, info.rloc16)
+        # Matter RouteTable.NextHop can be an alternate even on a direct link.
+        # PathCost excludes the first hop, unlike the Thread Route TLV's total.
+        for route in info.routes or ():
+            if not isinstance(route, dict) or route.get("8") is not True:
+                continue
+            rid, via = route.get("2"), route.get("3")
+            if type(rid) is not int or not 0 <= rid < 63 or rid == node.router_id:
+                continue
+            entry = node.routes.setdefault(rid, {})
+            if type(via) is int and 0 <= via < 63 and via not in (rid, node.router_id):
+                entry["via"] = via
+            lq_in, lq_out = _lq(route.get("5")), _lq(route.get("6"))
+            if route.get("9") is True and lq_in is not None and lq_out is not None:
+                entry.setdefault("lq", min(lq_in, lq_out))
         child_role = info.role in ("sleepy", "end_device")
         for entry in info.neighbors or ():
             address = entry.get("0")
@@ -291,6 +316,7 @@ def serialize(nodes: dict[str, Node], links: list[Link]) -> dict:
                 "border_router": node.border_router,
                 "rloc16": None if node.rloc16 is None else f"0x{node.rloc16:04x}",
                 "router_id": node.router_id,
+                "routes": {str(rid): route for rid, route in node.routes.items()},
                 "parent": node.parent,
                 "children": node.child_count,
                 "vendor": node.vendor,

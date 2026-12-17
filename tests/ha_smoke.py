@@ -116,6 +116,8 @@ async def main() -> None:
         network = next(s for s in states.values() if "nodes" in s.attributes)
         assert network.state == "6", network.state
         assert len(network.attributes["links"]) >= 5
+        border = next(n for n in network.attributes["nodes"] if n["border_router"])
+        assert border["routes"]["49"] == {"cost": 2, "lq": 2}
         registry = er.async_get(hass)
         signals = [e for e in registry.entities.values() if e.unique_id.endswith("_signal")]
         assert len(signals) == 5, [e.unique_id for e in signals]

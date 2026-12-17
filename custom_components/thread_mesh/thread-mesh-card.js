@@ -7,6 +7,7 @@ const METRICS = {
   signal: { name: "Signal", icon: "signal", unit: "dBm", ranges: ["≥ −70", "−71 to −80", "−81 to −88", "< −88"] },
   quality: { name: "Quality", icon: "chart-bar", unit: "LQ", ranges: ["3", "2", "1", "0"] },
   errors: { name: "Errors", icon: "alert-circle-outline", unit: "Frame errors", ranges: ["< 5%", "5–10%", "10–20%", "≥ 20%"] },
+  routes: { name: "Routes", icon: "routes" },
 };
 const LEVELS = ["strong", "fair", "weak", "poor", "unknown"];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -92,6 +93,52 @@ function network(state, hass) {
     n.signal = n.links.find((l) => n.parent ? peerOf(l, n.id) === n.parent : !l.child)?.signal ?? null;
   }
   return { devices, edges };
+}
+
+// Build paths backwards from the destination. A router's two-way LQ can
+// differ from its peer's estimate. Never use RSSI or a one-sided LQ as cost.
+function routeOptions(devices, device, reverse) {
+  const border = [...devices.values()].find((n) => n.border);
+  const router = device.router ? device : devices.get(device.parent);
+  if (!border || !router?.router || device === border) return {};
+  const [start, end] = reverse ? [border, router] : [router, border];
+  const report = (n) => n.routes?.[end.router_id];
+  const initial = { nodes: [end], costs: [], total: 0 };
+  const options = [], visited = new Set(), queue = new Map([[end, initial]]);
+  // Keep one best onward path per relay, never routing back through start.
+  const compare = (a, b) => a.total - b.total || Number(b.direct) - Number(a.direct)
+    || Number(b.hint) - Number(a.hint) || a.nodes.length - b.nodes.length || byName(a.nodes[1], b.nodes[1]);
+  if (start === end) options.push(initial);
+  while (queue.size && start !== end) {
+    const path = [...queue.values()].sort(compare)[0];
+    const next = path.nodes[0];
+    queue.delete(next);
+    visited.add(next);
+    for (const link of next.links) {
+      const from = devices.get(peerOf(link, next.id));
+      if (link.child || !from?.router || visited.has(from)) continue;
+      const lq = from.routes?.[next.router_id]?.lq ?? Math.min(link.a_lq ?? 0, link.b_lq ?? 0);
+      const cost = [0, 4, 2, 1][lq];
+      if (!cost) continue;
+      const entry = report(from);
+      const option = { nodes: [from, ...path.nodes], first: next, costs: [cost, ...path.costs], total: cost + path.total,
+        direct: next === end, hint: entry?.via != null && entry.via === next.router_id };
+      if (from === start) options.push(option);
+      else if ((entry?.cost == null || entry.cost === option.total)
+        && (!queue.has(from) || compare(option, queue.get(from)) < 0)) queue.set(from, option);
+    }
+  }
+  options.sort(compare);
+  const reported = start === end ? null : report(start)?.cost;
+  // Don't draw a preferred path if the reported cost contradicts our snapshot.
+  const best = reported == null || reported === options[0]?.total ? options[0] : null;
+  if (device !== router) {
+    for (const path of options) {
+      if (reverse) { path.nodes.push(device); path.costs.push(null); }
+      else { path.nodes.unshift(device); path.costs.unshift(null); }
+    }
+  }
+  return { options, best, reported };
 }
 
 // A stable router ring, with children outside their parent's sector. Keep the
@@ -208,6 +255,8 @@ class ThreadMeshCard extends HTMLElement {
     this._state = null;
     this._selection = this._previous = null;
     this._metric = "signal";
+    this._reverse = false;
+    this._compare = null;
     this._zoom = 1;
     this._tab = "links";
     this._options = { filter: "all", query: "", sort: "weak" };
@@ -236,7 +285,10 @@ class ThreadMeshCard extends HTMLElement {
     const graph = network(state, hass);
     this._devices = graph.devices;
     this._links = graph.edges;
-    if (!this._selected()) this._selection = this._previous = null;
+    if (!this._selected() || (this._metric === "routes" && this._selected().border)) {
+      this._selection = this._previous = this._compare = null;
+      this._reverse = false;
+    }
     if (!this._el(".viewport")) this._shell();
     this._header();
     this._map();
@@ -305,15 +357,29 @@ class ThreadMeshCard extends HTMLElement {
     return this._devices?.get(this._selection) || this._links?.find((l) => l.key === this._selection);
   }
 
+  _route() {
+    const device = this._selected();
+    if (this._metric !== "routes" || !device?.id || device.border) return null;
+    const result = routeOptions(this._devices, device, this._reverse);
+    const path = result.options?.find((p) => p.first?.id === this._compare) || result.best;
+    return { ...result, path };
+  }
+
   _map(center = false) {
     const viewport = this._el(".viewport");
     if (!viewport?.clientWidth) return;
     const metric = this._metric;
     const m = METRICS[metric];
-    for (const el of this.shadowRoot.querySelectorAll("[data-metric]")) el.setAttribute("aria-pressed", el.dataset.metric === metric);
+    for (const el of this.shadowRoot.querySelectorAll(".tools [data-metric]")) el.setAttribute("aria-pressed", el.dataset.metric === metric);
     this._el('[data-zoom="out"]').disabled = this._zoom <= 1;
     this._el('[data-zoom="in"]').disabled = this._zoom >= 2.5;
-    this._el(".legend").innerHTML = `<b>${m.unit}</b>` + m.ranges.map((range, i) =>
+    const routing = metric === "routes";
+    const route = this._route();
+    const path = route?.path;
+    this._el(".legend").innerHTML = routing
+      ? (path ? `<span><i class="route-color"></i>${path === route.best ? "Estimated path" : "Comparison path"}</span><span>Arrows show direction · Numbers show cost</span>`
+        : route ? "No route estimate for this direction" : "Select a device to trace its route to the border router")
+      : `<b>${m.unit}</b>` + m.ranges.map((range, i) =>
       `<span><i class="${LEVELS[i]}"></i>${esc(range)}</span>`).join("") + `<span class="child-key">Child link</span>`;
     const scene = this._el(".scene");
     if (!this._devices.size) {
@@ -324,8 +390,10 @@ class ThreadMeshCard extends HTMLElement {
     const graph = layout(this._devices, viewport.clientWidth, viewport.clientHeight, this._zoom);
     const { pos, width, height, small, nodeWidth } = graph;
     const selected = this._selected();
-    const focused = (l) => !selected || selected === l || selected.links?.includes(l);
-    const active = (n) => !selected || selected === n || n.links.some(focused);
+    const step = (l) => path?.nodes.findIndex((n, i, nodes) =>
+      (l.a === n.id || l.b === n.id) && peerOf(l, n.id) === nodes[i + 1]?.id) ?? -1;
+    const focused = (l) => routing ? step(l) >= 0 : !selected || selected === l || selected.links?.includes(l);
+    const active = (n) => !selected || selected === n || n.links.some(focused) || (routing && n.border);
     const lanes = this._links.map((l) => ({ l, p: pos.get(l.a), q: pos.get(l.b) })).sort((a, b) => a.l.key.localeCompare(b.l.key));
     const value = (l) => metric === "errors" ? pct(l.errors) : fmt(l[metric]);
     const title = (l) => esc(`${l.name}: ${value(l)} ${metric === "errors" ? "frame errors" : m.unit}`);
@@ -333,10 +401,17 @@ class ThreadMeshCard extends HTMLElement {
     scene.style.height = `${height}px`;
     scene.classList.toggle("compact", small);
     scene.style.setProperty("--node-w", `${nodeWidth}px`);
-    const edges = lanes.map(({ l, p, q }) => `<g class="edge ${level(l[metric], metric)}${l.child ? " child" : ""}${focused(l) ? "" : " dim"}${selected === l ? " selected" : ""}" data-pick="${esc(l.key)}">
+    const edges = lanes.map(({ l, p, q }) => routing
+      ? `<g class="edge route-color${l.child ? " child" : ""}${focused(l) ? " selected" : " dim"}"><path d="M${p.x},${p.y} L${q.x},${q.y}"/></g>`
+      : `<g class="edge ${level(l[metric], metric)}${l.child ? " child" : ""}${focused(l) ? "" : " dim"}${selected === l ? " selected" : ""}" data-pick="${esc(l.key)}">
       <title>${title(l)}</title><path d="M${p.x},${p.y} L${q.x},${q.y}"/><path class="hit" d="M${p.x},${p.y} L${q.x},${q.y}"/></g>`).join("");
-    const labels = edgeLabels(lanes, graph).map(({ l, x, y }) =>
-      `<button class="badge ${level(l[metric], metric)}${focused(l) ? "" : " dim"}" style="left:${x}px;top:${y}px" data-pick="${esc(l.key)}" aria-label="${title(l)}" title="${title(l)}">${value(l)}</button>`).join("");
+    const labels = edgeLabels(routing ? lanes.filter(({ l }) => focused(l)) : lanes, graph).map(({ l, x, y }) => {
+      if (routing) {
+        const i = step(l), a = pos.get(path.nodes[i].id), b = pos.get(path.nodes[i + 1].id);
+        return `<span class="badge route-color" style="left:${x}px;top:${y}px"><b style="transform:rotate(${Math.atan2(b.y - a.y, b.x - a.x)}rad)">➜</b>${path.costs[i] ?? ""}</span>`;
+      }
+      return `<button class="badge ${level(l[metric], metric)}${focused(l) ? "" : " dim"}" style="left:${x}px;top:${y}px" data-pick="${esc(l.key)}" aria-label="${title(l)}" title="${title(l)}">${value(l)}</button>`;
+    }).join("");
     const nodes = [...this._devices.values()].map((n) => {
       const p = pos.get(n.id);
       const sub = `${n.border ? ROLE[n.role] || n.kind : n.kind}${n.router_id != null ? ` · ID ${n.router_id}` : ""}`;
@@ -376,14 +451,58 @@ class ThreadMeshCard extends HTMLElement {
       </div>`;
   }
 
+  _routeList() {
+    const devices = [...this._devices.values()].filter((n) => !n.border).sort(byName);
+    return `<div class="detail"><h2>Routes to border router</h2>
+      <small>Choose a device to compare paths in both directions. Estimates use link quality, not signal strength alone.</small>
+      ${devices.map((n) => {
+        const { best } = routeOptions(this._devices, n, false);
+        const label = !best ? "Not enough data" : !n.router ? `Parent: ${this._devices.get(n.parent).name}`
+          : best.direct ? "Direct" : `Via ${best.first.name}`;
+        return `<button class="route-row" data-pick="${esc(n.id)}">${icon(n.icon)}
+          <span><b>${esc(n.name)}</b><small>${esc(label)}</small></span>
+          ${best?.total ? `<small>Cost ${best.total}</small>` : ""}${icon("chevron-right")}</button>`;
+      }).join("")}</div>`;
+  }
+
+  _routeDetail(n) {
+    const { options, path, best, reported } = this._route();
+    const tie = best && best.total === options[1]?.total;
+    const direct = n.router ? "Direct" : this._reverse ? "Direct to parent" : "Direct from parent";
+    const note = !best ? reported === 0 ? "The router reports this destination as unreachable."
+      : reported != null ? `Reported cost ${reported} does not match the available paths. Try refreshing.`
+      : "Not enough routing data to trace this direction."
+      : tie && best.direct ? "Direct and relayed paths tie. OpenThread prefers the direct link."
+      : tie ? "Several relays tie for lowest cost. The estimate shows one possibility."
+      : best.total ? "Lower total cost is preferred. LQ 3, 2 and 1 cost 1, 2 and 4 per hop."
+      : "This device is attached directly to the border router.";
+    return `<div class="device-title"><span class="glyph">${icon(n.icon)}</span><h2>${esc(n.name)}</h2></div>
+      <div class="segments directions">${["To border router", "From border router"].map((label, i) =>
+        `<button data-direction="${i}" aria-pressed="${this._reverse === !!i}">${label}</button>`).join("")}</div>
+      ${path ? `<div class="path"><div><b>${path === best ? "Estimated path" : "Comparison path"}</b>
+        ${path.total ? `<b>${path === best && reported != null ? "Reported cost" : "Cost"} ${path.total}</b>` : ""}</div>
+        ${path.nodes.map((p) => esc(p.name)).join(" → ")}</div>` : ""}
+      <small>${note}</small>
+      ${options?.[0]?.first ? `<h3>Compare paths</h3>${options.map((p) =>
+        `<button class="route-row" data-via="${esc(p.first.id)}" aria-pressed="${path === p}">
+          ${icon(p.direct ? "arrow-right" : "routes")}<span><b>${p.direct ? direct : "Via " + esc(p.first.name)}</b>
+          ${p === best || p.hint ? `<small>${[p === best && "Estimated", p.hint && "Matter relay"].filter(Boolean).join(" · ")}</small>` : ""}</span>
+          <b>${p.direct ? "" : p.costs.filter(Boolean).join(" + ") + " = "}${p.total}</b></button>`
+      ).join("")}` : ""}
+      <small class="route-note">${!n.router && options?.[0]?.total ? "Costs exclude the child–parent link. " : ""}${options?.some((p) => p.hint)
+        ? "Matter lists a possible relay, not necessarily the one in use. " : ""}Routes are estimates, not packet traces.</small>
+      <button class="history" data-metric="signal">${icon("access-point")} Device details</button>`;
+  }
+
   _detail() {
     const panel = this._el("aside");
     const item = this._selected();
     const y = panel.scrollTop;
-    panel.innerHTML = !item ? this._overview() : `<div class="detail">
-      <div class="back"><button data-back>${icon("arrow-left")} ${this._previous ? "Device" : "Overview"}</button>
+    const routing = this._metric === "routes";
+    panel.innerHTML = !item ? (routing ? this._routeList() : this._overview()) : `<div class="detail${routing ? " routing" : ""}">
+      <div class="back"><button data-back>${icon("arrow-left")} ${routing ? "Routes" : this._previous ? "Device" : "Overview"}</button>
         <button data-close aria-label="Close details">${icon("close")}</button></div>
-      ${item.id ? this._device(item) : this._link(item)}</div>`;
+      ${routing ? this._routeDetail(item) : item.id ? this._device(item) : this._link(item)}</div>`;
     panel.scrollTop = y;
   }
 
@@ -397,7 +516,8 @@ class ThreadMeshCard extends HTMLElement {
     return `<div class="device-title"><span class="glyph">${icon(n.icon)}</span><div><h2>${esc(n.name)}</h2>
       <small>${esc([n.kind, n.border && ROLE[n.role], n.area].filter(Boolean).join(" · "))}</small></div></div>
       ${n.issue ? `<div class="poor">${esc(n.issue)}</div>` : ""}
-      <div class="actions">${n.deviceId ? `<a href="/config/devices/device/${encodeURIComponent(n.deviceId)}">${icon("open-in-new")} Device</a>` : ""}${this._history(n.sensor, "Signal history")}</div>
+      <div class="actions">${n.deviceId ? `<a href="/config/devices/device/${encodeURIComponent(n.deviceId)}">${icon("open-in-new")} Device</a>` : ""}${this._history(n.sensor, "Signal history")}
+        <button class="history" data-metric="routes">${icon("routes")} Routes</button></div>
       <dl>${facts.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
       <h3>Connections · ${n.links.length}</h3>
       ${n.links.map((l) => `<button class="peer" data-pick="${esc(l.key)}">${esc(this._devices.get(peerOf(l, n.id)).name)}
@@ -489,8 +609,14 @@ class ThreadMeshCard extends HTMLElement {
 
   _select(key, back = false) {
     const current = this._selected();
+    this._compare = null;
+    if (this._metric === "routes") {
+      if (key?.includes(":")) this._metric = "signal";
+      else if (this._devices.get(key)?.border) key = null;
+    }
     this._previous = !back && current?.id && key?.includes(":") ? current.id : null;
     this._selection = key === this._selection ? null : key;
+    if (!this._selection) this._reverse = false;
     const panel = this._el("aside");
     const keyboard = this.shadowRoot.activeElement?.matches(":focus-visible");
     panel.scrollTop = 0;
@@ -539,8 +665,26 @@ class ThreadMeshCard extends HTMLElement {
       this._select(d.pick);
     }
     else if ("close" in d || "back" in d) this._select("back" in d ? this._previous : null, true);
-    else if (d.metric) { this._metric = d.metric; this._map(); }
-    else if (d.zoom) {
+    else if (d.metric || d.direction || d.via) {
+      if (d.metric === "routes" && (this._selected()?.key || this._selected()?.border)) {
+        this._selection = this._previous = null;
+        this._rows();
+      }
+      if (d.metric) {
+        this._metric = d.metric;
+        this._reverse = false;
+        this._el("aside").scrollTop = 0;
+      }
+      const compare = d.via && d.via !== this._compare && d.via !== this._route()?.best?.first?.id;
+      this._compare = compare ? d.via : null;
+      if (d.direction) this._reverse = d.direction === "1";
+      this._map();
+      this._detail();
+      if (d.via || d.direction) {
+        const selector = d.via ? `[data-via="${CSS.escape(d.via)}"]` : `[data-direction="${d.direction}"]`;
+        this._el(selector)?.focus({ preventScroll: true });
+      }
+    } else if (d.zoom) {
       const viewport = this._el(".viewport");
       const x = (viewport.scrollLeft + viewport.clientWidth / 2) / viewport.scrollWidth;
       const y = (viewport.scrollTop + viewport.clientHeight / 2) / viewport.scrollHeight;
@@ -620,7 +764,21 @@ const STYLE = `<style>
   .tools { justify-content: space-between; padding: 16px 16px 3px; }
   .segments, .zoom { display: flex; gap: 2px; padding: 3px; background: var(--paper); border: 1px solid var(--line); border-radius: 11px; box-shadow: 0 2px 5px #162b5006; }
   .tools button { height: 32px; font-size: 13px; font-weight: 500; padding: 0 13px; color: var(--muted); }
-  .tools button[aria-pressed=true] { color: var(--accent); background: var(--wash); }
+  .segments button[aria-pressed=true], .route-row[aria-pressed=true] { color: var(--accent); background: var(--wash); }
+  .route-color { --tone: var(--accent); pointer-events: none; }
+  .badge.route-color { display: flex; align-items: center; justify-content: center; gap: 5px; color: var(--paper); background: var(--accent); }
+  .badge.route-color b { font-size: 15px; line-height: 1; }
+  .directions { margin: 12px 0; }
+  .directions button { flex: 1; padding: 8px 2px; font-size: 12px; text-align: center; font-weight: 500; }
+  .path { padding: 12px; border-radius: 10px; background: var(--wash); margin-bottom: 8px; font-size: 14px; }
+  .path div { display: flex; justify-content: space-between; margin-bottom: 6px; color: var(--accent); font-size: 12px; }
+  .routing h3, .route-note { margin: 12px 0 6px; }
+  .routing .route-row { min-height: 36px; padding-block: 7px; }
+  .route-row { width: 100%; gap: 10px; padding: 10px; font-size: 13px; }
+  .route-row > span { flex: 1; min-width: 0; }
+  .route-row > b { max-width: 46%; text-align: right; }
+  .route-row ha-icon { color: var(--muted); }
+  .detail > small + .route-row { margin-top: 12px; }
   .zoom button { padding: 0; width: 32px; color: var(--ink); }
   .legend { justify-content: center; gap: 8px 20px; padding: 14px 12px; color: var(--muted); font-size: 12px; background: var(--paper); border-top: 1px solid var(--line); flex-wrap: wrap; }
   .legend span, .breakdown span { display: inline-flex; align-items: center; gap: 6px; }
@@ -765,7 +923,8 @@ const STYLE = `<style>
     main { margin: 0 10px; gap: 12px; --map-h: 594px; }
     .map, aside { border-radius: 13px; }
     .tools { padding: 10px 10px 2px; gap: 4px; }
-    .segments ha-icon { display: none; }
+    .tools .segments ha-icon { display: none; }
+    .tools .segments button { padding-inline: clamp(4px, 1.5cqw, 8px); }
     .tools button { font-size: 12px; }
     .legend { gap: 5px 10px; font-size: 11.5px; padding: 11px 6px; }
     .legend i { width: 9px; }
@@ -795,7 +954,9 @@ const STYLE = `<style>
     .row.device .strength { grid-column: 1 / 3; }
   }
   @container (max-width: 380px) {
-    .tools button { padding: 0 7px; }
+    .tools .segments button { padding-inline: 4px; }
+    .tools { padding-inline: 5px; }
+    .segments, .zoom { gap: 0; padding: 2px; }
     .zoom button { width: 27px; padding: 0; }
     .legend { gap: 4px 7px; font-size: 11px; }
     .choice { font-size: 12px; }
@@ -804,7 +965,7 @@ const STYLE = `<style>
   }
   @container (max-width: 330px) {
     .brand, .choice ha-icon:first-child, .row .name ha-icon { display: none; }
-    .tools button { padding: 0 4px; } .zoom button { padding: 0; width: 24px; }
+    .tools .segments button { padding-inline: 3px; font-size: 11.5px; } .zoom button { padding: 0; width: 24px; }
     .choice select { padding-left: 9px; }
   }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

@@ -29,6 +29,7 @@ MATTER_TIMEOUT = 15
 MATTER_CONCURRENCY = 6
 ROLE_PATH = "0/53/1"
 TABLE_PATH = "0/53/7"
+ROUTE_PATH = "0/53/8"
 RLOC_PATH = "0/53/64"
 
 
@@ -179,7 +180,7 @@ class MeshCoordinator(DataUpdateCoordinator[MeshData]):
                 try:
                     async with asyncio.timeout(min(MATTER_TIMEOUT, remaining)):
                         result = await client.read_attribute(
-                            node.node_id, [ROLE_PATH, TABLE_PATH, RLOC_PATH]
+                            node.node_id, [ROLE_PATH, TABLE_PATH, ROUTE_PATH, RLOC_PATH]
                         )
                 except TimeoutError:
                     return info
@@ -193,6 +194,8 @@ class MeshCoordinator(DataUpdateCoordinator[MeshData]):
                     info.status = "ok"
                 else:
                     info.status = "unsupported"
+                if isinstance(result.get(ROUTE_PATH), list):
+                    info.routes = result[ROUTE_PATH]
                 info.role = MATTER_ROLES.get(result.get(ROLE_PATH), info.role)
                 info.rloc16 = parse_rloc(result.get(RLOC_PATH)) or info.rloc16
             return info

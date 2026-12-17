@@ -21,7 +21,7 @@ BR_DIAG = {
         "routeData": [
             {"routeId": 23, "linkQualityOut": 3, "linkQualityIn": 3},
             {"routeId": 45, "linkQualityOut": 3, "linkQualityIn": 3},
-            {"routeId": 49, "linkQualityOut": 2, "linkQualityIn": 2},
+            {"routeId": 49, "linkQualityOut": 2, "linkQualityIn": 2, "routeCost": 2},
             {"routeId": 58, "linkQualityOut": 0, "linkQualityIn": 0},
         ]
     },
@@ -101,6 +101,40 @@ class MeshTest(unittest.TestCase):
         # R2 hears R1 directly (LQ 3); its own route entry (id 45) is not a link.
         self.assertEqual(self.link(links, R2, R1).sides[R2].lq, 3)
         self.assertFalse(any(link.a == link.b for link in links))
+
+    def test_routes_keep_costs_separate_from_matter_relay_hints(self):
+        mesh = Mesh()
+        mesh.add_otbr(BR_DIAG, border_router=True, leader_router_id=58)
+        routes = [
+            {"routeId": 58, "linkQualityOut": 2, "linkQualityIn": 3, "routeCost": 2},
+            {"routeId": 45, "linkQualityOut": 0, "linkQualityIn": 0, "routeCost": 3},
+            {"routeId": 0, "linkQualityOut": 0, "linkQualityIn": 0, "routeCost": 0},
+        ]
+        mesh.add_otbr(
+            {"extAddress": R3, "rloc16": "0xc400", "route": {"routeData": routes}},
+            border_router=False,
+            leader_router_id=58,
+        )
+        table = [
+            {"2": 58, "3": 23, "4": 1, "5": 3, "6": 3, "8": True, "9": True},
+            {"2": 23, "3": 63, "5": 3, "6": 3, "8": True, "9": True},
+            {"2": 45, "3": 0, "8": True},
+            {"2": 49, "3": 23, "8": True},
+            {"2": 42, "3": 23, "8": False},
+        ]
+        mesh.add_matter(MatterInfo(R3, "Lamp", None, 0xC400, "router", [], "ok", table))
+        nodes, links = mesh.build()
+        lamp = next(n for n in serialize(nodes, links)["nodes"] if n["id"] == R3)
+        self.assertEqual(
+            lamp["routes"],
+            {
+                "58": {"cost": 2, "lq": 2, "via": 23},
+                "23": {"lq": 3},
+                "45": {"cost": 3, "lq": 0, "via": 0},
+                "0": {"cost": 0, "lq": 0},
+            },
+        )
+        self.assertFalse(any({link.a, link.b} == {R3, R2} for link in links))
 
     def test_matter_adds_names_and_reverse_rssi(self):
         neighbor = {"0": int(BR, 16), "2": 0xE800, "5": 3, "6": -68, "8": 1, "13": False}
