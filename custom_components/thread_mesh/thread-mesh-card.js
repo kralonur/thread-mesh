@@ -1,532 +1,820 @@
-// Thread Mesh card: network summary, interactive mesh map, device details, and links.
+// Thread Mesh — dependency-free Home Assistant dashboard card.
 const ROLE = {
   leader: "Leader", router: "Router", reed: "REED", end_device: "End device",
   sleepy: "Sleepy", detached: "Detached", unknown: "Unknown",
 };
-const BAD_ERR = 20;
-
+const METRICS = {
+  signal: { name: "Signal", icon: "signal", unit: "dBm", ranges: ["≥ −70", "−71 to −80", "−81 to −88", "< −88"] },
+  quality: { name: "Quality", icon: "chart-bar", unit: "LQ", ranges: ["3", "2", "1", "0"] },
+  errors: { name: "Errors", icon: "alert-circle-outline", unit: "Frame errors", ranges: ["< 5%", "5–10%", "10–20%", "≥ 20%"] },
+};
+const LEVELS = ["strong", "fair", "weak", "poor", "unknown"];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const icon = (name) => `<ha-icon icon="mdi:${name}" aria-hidden="true"></ha-icon>`;
+const fmt = (v, suffix = "") => Number.isFinite(v) ? `${String(v).replace("-", "−")}${suffix}` : "—";
+const pct = (v) => fmt(v, "%");
+const min = (a, b) => a == null ? b ?? null : b == null ? a : Math.min(a, b);
+const weakest = (a, b) => (a.signal ?? Infinity) - (b.signal ?? Infinity);
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true });
+const peerOf = (link, id) => link.a === id ? link.b : link.a;
 
-function level(rssi, lq) {
-  if (rssi != null) {
-    if (rssi >= -70) return "good";
-    if (rssi >= -80) return "fair";
-    if (rssi >= -88) return "weak";
-    return "bad";
-  }
-  return { 3: "good", 2: "fair", 1: "weak", 0: "bad" }[lq] ?? "none";
+function level(value, metric = "signal") {
+  if (value == null) return "unknown";
+  if (metric === "quality") return LEVELS[3 - value];
+  if (metric === "errors") return value < 5 ? "strong" : value < 10 ? "fair" : value < 20 ? "weak" : "poor";
+  return value >= -70 ? "strong" : value >= -80 ? "fair" : value >= -88 ? "weak" : "poor";
 }
 
-const LEVEL_TEXT = { good: "Good", fair: "Fair", weak: "Weak", bad: "Poor", none: "No data" };
+function issueText(link) {
+  const reasons = [];
+  if (link.signal != null && link.signal < -80) reasons.push(`${fmt(link.signal)} dBm`);
+  if (link.quality != null && link.quality < 2) reasons.push(`LQ ${link.quality}`);
+  if (link.errors >= 20) reasons.push(`${pct(link.errors)} errors`);
+  return reasons.join(" · ");
+}
+
+function network(state, hass) {
+  const { nodes, links, border_router: br } = state.attributes;
+  const devices = new Map();
+  const signals = new Map();
+  const directions = new Map();
+  const icons = new Map();
+  // Registry IDs survive user renames. Resolve link history by receiver and peer,
+  // not by guessing an entity_id from the device's display name.
+  for (const e of Object.values(hass.entities ?? {})) {
+    if (!e.device_id) continue;
+    const attrs = hass.states[e.entity_id]?.attributes;
+    if (e.platform === "thread_mesh") {
+      if (attrs?.extended_address) signals.set(attrs.extended_address, e);
+      if (attrs?.peer_extended_address) directions.set(`${e.device_id}:${attrs.peer_extended_address}`, e.entity_id);
+    } else if (e.platform === "matter") {
+      const domain = e.entity_id.split(".")[0];
+      const glyph = { light: "lightbulb-outline", switch: attrs?.device_class === "outlet" ? "power-socket-eu" : "toggle-switch-outline",
+        cover: "blinds-horizontal", lock: "lock-outline", fan: "fan", climate: "thermostat", event: "gesture-tap-button" }[domain];
+      if (glyph) icons.set(e.device_id, glyph);
+    }
+  }
+  function add(n) {
+    const border = n.border_router || n.id === br;
+    const router = border || n.router_id != null || ["router", "leader"].includes(n.role);
+    const sensor = signals.get(n.id);
+    const deviceId = n.device_id || (border ? hass.entities?.[state.entity_id]?.device_id : sensor?.device_id);
+    const device = hass.devices?.[deviceId];
+    const area = hass.areas?.[device?.area_id]?.name;
+    const issue = n.matter === "offline" ? "Offline in Matter" : n.role === "detached" ? "Detached"
+      : (router || n.matter) && n.otbr !== "ok" && n.matter !== "ok" ? "No diagnostic response" : "";
+    devices.set(n.id, {
+      ...n, deviceId, border, router, area, issue, links: [], sensor: sensor?.entity_id,
+      name: (!border && device?.name_by_user) || n.name || `Thread ${n.id.slice(-4)}`,
+      kind: border ? "Border router" : ROLE[n.role] || "Unknown",
+      icon: border ? "router-wireless" : icons.get(deviceId) || (router ? "access-point" : n.role === "sleepy" ? "sleep" : "chip"),
+    });
+  }
+  nodes.forEach(add);
+  const edges = links.map((raw) => {
+    const l = {
+      ...raw, key: [raw.a, raw.b].sort().join(":"), signal: min(raw.a_rssi, raw.b_rssi),
+      quality: min(raw.a_lq, raw.b_lq), errors: raw.a_err == null && raw.b_err == null ? null : Math.max(raw.a_err ?? 0, raw.b_err ?? 0),
+    };
+    l.issue = issueText(l);
+    l.severe = level(l.signal) === "poor" || l.quality === 0 || l.errors >= 20;
+    for (const end of ["a", "b"]) {
+      if (!devices.has(l[end])) add({ id: l[end] });
+      const device = devices.get(l[end]);
+      device.links.push(l);
+      l[`${end}_sensor`] = directions.get(`${device.deviceId}:${peerOf(l, device.id)}`);
+    }
+    l.name = `${devices.get(l.a).name} ↔ ${devices.get(l.b).name}`;
+    return l;
+  });
+  for (const n of devices.values()) {
+    n.links.sort(weakest);
+    n.signal = n.links.find((l) => n.parent ? peerOf(l, n.id) === n.parent : !l.child)?.signal ?? null;
+  }
+  return { devices, edges };
+}
+
+// A stable router ring, with children outside their parent's sector. Keep the
+// labels in CSS pixels; grow the scrollable canvas rather than shrinking text.
+function layout(devices, width, height, zoom) {
+  const small = width < 720;
+  const nodes = [...devices.values()];
+  const routers = nodes.filter((n) => n.router).sort((a, b) => Number(b.border) - Number(a.border)
+    || (a.router_id ?? 99) - (b.router_id ?? 99) || a.id.localeCompare(b.id));
+  const pos = new Map();
+  const polar = (id, angle, r) => pos.set(id, { x: Math.sin(angle) * r, y: -Math.cos(angle) * r });
+  const circle = 2 * Math.PI;
+  routers.forEach((router, i) => {
+    const angle = circle * i / routers.length;
+    polar(router.id, angle, routers.length === 1 ? 0 : 1);
+    const kids = nodes.filter((n) => !n.router && n.parent === router.id).sort(byName);
+    kids.forEach((n, j) => {
+      if (routers.length === 1) polar(n.id, circle * j / kids.length + Math.PI / 2, 1);
+      else if (i === 0 && kids.length === 2 && routers.length <= 4) {
+        pos.set(n.id, { x: j ? 1 : -1, y: small ? -2.1 : -1.36 });
+      } else {
+        const spacing = Math.min(0.75, circle / routers.length / kids.length);
+        polar(n.id, angle + (j - (kids.length - 1) / 2) * spacing, 1.95);
+      }
+    });
+  });
+  const loose = nodes.filter((n) => !pos.has(n.id)).sort(byName);
+  const bottom = Math.max(0, ...[...pos.values()].map((p) => p.y)) + 1;
+  loose.forEach((n, i) => pos.set(n.id, { x: i % 4, y: bottom + Math.floor(i / 4) }));
+  const points = [...pos.values()];
+  const padX = small ? Math.min(74, width * 0.177) : Math.min(119, width * 0.155);
+  const padY = small ? 48 : 42;
+  const nodeWidth = Math.round(padX * 2 - (small ? 14 : 32));
+  function fit(axis, room, pad) {
+    const coords = points.map((p) => p[axis]);
+    const start = Math.min(...coords), span = Math.max(...coords) - start;
+    // sin(π) isn't exactly zero; don't stretch a vertical pair into a diagonal.
+    for (const p of points) p[axis] = span > 1e-6 ? pad + (p[axis] - start) * (room - pad * 2) / span : room / 2;
+  }
+  fit("x", width, padX);
+  fit("y", height, padY);
+  let scale = 1;
+  points.forEach((p, i) => {
+    for (const q of points.slice(i + 1)) {
+      const gap = Math.max(Math.abs(p.x - q.x) / (nodeWidth + 16), Math.abs(p.y - q.y) / (small ? 96 : 84));
+      if (gap) scale = Math.max(scale, 1 / gap);
+    }
+  });
+  scale *= zoom;
+  for (const p of points) {
+    p.x = (p.x - padX) * scale + padX;
+    p.y = (p.y - padY) * scale + padY;
+  }
+  return { pos, nodeWidth, small, width: (width - padX * 2) * scale + padX * 2, height: (height - padY * 2) * scale + padY * 2 };
+}
+
+function edgeLabels(lanes, graph) {
+  // Prefer midpoints, but keep badges away from other badges, nodes and crossings.
+  const labels = [];
+  for (const { l, p, q } of lanes) {
+    for (const t of [0.5, 0.375, 0.625, 0.25, 0.75]) {
+      const x = p.x + (q.x - p.x) * t, y = p.y + (q.y - p.y) * t;
+      const dx = graph.nodeWidth / 2 + (graph.small ? 20 : 26);
+      if ([...graph.pos.values()].some((v) => Math.abs(v.x - x) < dx && Math.abs(v.y - y) < (graph.small ? 48 : 43))) continue;
+      if (labels.some((v) => Math.abs(v.x - x) < 54 && Math.abs(v.y - y) < 28)) continue;
+      const crossing = lanes.some(({ l: other, p: a, q: b }) => {
+        if (l === other) return false;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const u = ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy);
+        return u > 0 && u < 1 && Math.abs(a.x + u * dx - x) < 22 && Math.abs(a.y + u * dy - y) < 15;
+      });
+      if (!crossing) { labels.push({ l, x, y }); break; }
+    }
+  }
+  return labels;
+}
 
 class ThreadMeshCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._resize = new ResizeObserver(() => this._map(true));
+    this.shadowRoot.addEventListener("click", (event) => this._click(event));
+    for (const type of ["pointerover", "pointerout"]) {
+      this.shadowRoot.addEventListener(type, (event) => {
+        const item = event.target.closest("[data-pick]");
+        if (event.pointerType !== "mouse" || !item || item.contains(event.relatedTarget)) return;
+        const selector = `[data-pick="${CSS.escape(item.dataset.pick)}"]`;
+        for (const other of this.shadowRoot.querySelectorAll(selector)) {
+          other.classList.toggle("highlight", type === "pointerover");
+        }
+      });
+    }
+    this.shadowRoot.addEventListener("input", (event) => {
+      const field = event.target.name;
+      if (!["query", "filter", "sort"].includes(field)) return;
+      this._options[field] = event.target.value;
+      this._rows();
+    });
+    this.shadowRoot.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && e.target.tagName !== "INPUT") this._select(null);
+    });
+  }
+
+  static getStubConfig() { return {}; }
+  getCardSize() { return 15; }
+  getGridOptions() { return { columns: "full", min_columns: 6 }; }
+  connectedCallback() { if (this._el(".viewport")) this._resize.observe(this._el(".viewport")); }
+  disconnectedCallback() { this._resize.disconnect(); }
+  _el(selector) { return this.shadowRoot.querySelector(selector); }
+
   setConfig(config) {
-    this._config = config || {};
-    this._key = null;
-    this._sel = null;
-    this._filter = "all";
-  }
-
-  static getStubConfig() {
-    return {};
-  }
-
-  getCardSize() {
-    return 10;
-  }
-
-  getGridOptions() {
-    return { columns: "full", min_columns: 6 };
+    this._config = config ?? {};
+    this._state = null;
+    this._selection = this._previous = null;
+    this._metric = "signal";
+    this._zoom = 1;
+    this._tab = "links";
+    this._options = { filter: "all", query: "", sort: "weak" };
+    if (this._el(".viewport")) this._controls();
+    if (this._hass) this.hass = this._hass;
   }
 
   set hass(hass) {
+    const old = this._hass;
     this._hass = hass;
-    const state = this._config.entity
-      ? hass.states[this._config.entity]
-      : Object.values(hass.states).find(
-        (s) => s.entity_id.startsWith("sensor.") && Array.isArray(s.attributes.nodes)
-          && Array.isArray(s.attributes.links),
-      );
-    const key = state ? `${state.entity_id}:${state.last_updated}` : "none";
-    if (key === this._key) return;
-    this._key = key;
+    if (!this._config) return;
+    const state = this._config.entity ? hass.states[this._config.entity]
+      : hass.states[this._state?.entity_id] ?? Object.values(hass.states).find((s) =>
+        s.entity_id.startsWith("sensor.") && Array.isArray(s.attributes.nodes) && Array.isArray(s.attributes.links));
+    if (this._state === state && this.shadowRoot.childElementCount && old?.devices === hass.devices
+      && old?.areas === hass.areas && old?.entities === hass.entities && old?.themes?.darkMode === hass.themes?.darkMode) return;
     this._state = state;
-    this._prepare();
-    this._render();
-  }
-
-  // ---------- data ----------
-
-  _prepare() {
-    if (!this._state) return;
-    const hass = this._hass;
-    const { nodes, links, border_router: br } = this._state.attributes;
-    const byId = {};
-    for (const n of nodes) {
-      const dev = n.device_id && hass.devices?.[n.device_id];
-      const area = dev?.area_id && hass.areas?.[dev.area_id]?.name;
-      byId[n.id] = {
-        ...n,
-        br: n.border_router || n.id === br,
-        router: n.router_id != null || ["router", "leader"].includes(n.role),
-        area: area || null,
-        links: [],
-      };
-    }
-    const ls = links.map((l, i) => {
-      const values = [l.a_rssi, l.b_rssi].filter((v) => v != null);
-      const errs = [l.a_err, l.b_err].filter((v) => v != null);
-      const link = {
-        ...l,
-        key: `l${i}`,
-        worst: values.length ? Math.min(...values) : null,
-        err: errs.length ? Math.max(...errs) : null,
-      };
-      link.level = level(link.worst, Math.min(l.a_lq ?? 3, l.b_lq ?? 3));
-      link.issue = ["weak", "bad"].includes(link.level) || (link.err ?? 0) >= BAD_ERR;
-      for (const end of [l.a, l.b]) {
-        if (!byId[end]) {
-          byId[end] = { id: end, name: `Thread ${end.slice(-4)}`, role: "unknown", links: [] };
-        }
-        byId[end].links.push(link);
-      }
-      return link;
-    });
-    for (const n of Object.values(byId)) {
-      n.issue = (n.matter && !["ok", "offline"].includes(n.matter) && n.otbr !== "ok")
-        || n.matter === "offline"
-        || (n.router && n.otbr !== "ok" && n.matter !== "ok");
-    }
-    this._byId = byId;
-    this._links = ls;
-    this._layout();
-  }
-
-  _name(id) {
-    return this._byId[id]?.name ?? `Thread ${id.slice(-4)}`;
-  }
-
-  _layout() {
-    const nodes = Object.values(this._byId);
-    const routers = nodes.filter((n) => n.router)
-      .sort((a, b) => b.br - a.br || (a.router_id ?? 99) - (b.router_id ?? 99));
-    const pos = {};
-    const n = routers.length;
-    const R = n <= 1 ? 0 : Math.max(150, n * 30);
-    routers.forEach((r, i) => {
-      const a = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(n, 1);
-      pos[r.id] = { x: R * Math.cos(a), y: R * Math.sin(a), a };
-    });
-    const kids = {};
-    for (const c of nodes) {
-      if (!c.router && c.parent && pos[c.parent]) (kids[c.parent] ||= []).push(c);
-    }
-    for (const [pid, list] of Object.entries(kids)) {
-      const p = pos[pid];
-      list.sort((x, y) => x.name.localeCompare(y.name));
-      const step = n <= 1 ? (2 * Math.PI) / list.length : Math.min(1.0, 3.2 / list.length);
-      const dist = 115 + Math.max(0, list.length - 4) * 10;
-      list.forEach((c, j) => {
-        const a = (n <= 1 ? Math.PI / 2 : p.a) + (j - (list.length - 1) / 2) * step;
-        pos[c.id] = { x: p.x + dist * Math.cos(a), y: p.y + dist * Math.sin(a) };
-      });
-    }
-    const loose = nodes.filter((x) => !pos[x.id]);
-    const ys = Object.values(pos).map((p) => p.y);
-    const bottom = (ys.length ? Math.max(...ys) : 0) + 110;
-    loose.forEach((x, i) => {
-      pos[x.id] = { x: (i - (loose.length - 1) / 2) * 120, y: bottom };
-    });
-    const xs = Object.values(pos).map((p) => p.x);
-    const ys2 = Object.values(pos).map((p) => p.y);
-    const pad = 70;
-    this._box = xs.length
-      ? [Math.min(...xs) - pad - 20, Math.min(...ys2) - pad, Math.max(...xs) - Math.min(...xs) + 2 * pad + 40,
-        Math.max(...ys2) - Math.min(...ys2) + 2 * pad + 20]
-      : [-100, -100, 200, 200];
-    this._pos = pos;
-  }
-
-  // ---------- render ----------
-
-  _render() {
-    if (!this.shadowRoot) {
-      this.attachShadow({ mode: "open" });
-      this.shadowRoot.addEventListener("click", (e) => this._click(e));
-      this.shadowRoot.addEventListener("mouseover", (e) => this._hover(e, true));
-      this.shadowRoot.addEventListener("mouseout", (e) => this._hover(e, false));
-    }
-    if (!this._state) {
-      this.shadowRoot.innerHTML = `${STYLE}<ha-card><div class="empty">No Thread Mesh sensor found. Add the Thread Mesh integration first.</div></ha-card>`;
+    this.toggleAttribute("dark", !!hass.themes?.darkMode);
+    const attrs = state?.attributes;
+    if (!Array.isArray(attrs?.nodes) || !Array.isArray(attrs.links) || ["unavailable", "unknown"].includes(state.state)) {
+      this._resize.disconnect();
+      this.shadowRoot.innerHTML = `${STYLE}<ha-card><div class="empty">${icon("access-point-off")}<b>Thread mesh unavailable</b>
+        ${state ? "Waiting for network diagnostics from the border router." : "Check the Thread Mesh integration and network sensor."}</div></ha-card>`;
       return;
     }
-    this.shadowRoot.innerHTML = `${STYLE}<ha-card><div class="wrap">${this._header()}
-      <div class="main">
-        <div class="map">${this._svg()}${this._legend()}</div>
-        <aside class="detail">${this._detail()}</aside>
-      </div>
-      ${this._list()}
+    const graph = network(state, hass);
+    this._devices = graph.devices;
+    this._links = graph.edges;
+    if (!this._selected()) this._selection = this._previous = null;
+    if (!this._el(".viewport")) this._shell();
+    this._header();
+    this._map();
+    this._detail();
+    this._rows();
+  }
+
+  _shell() {
+    this.shadowRoot.innerHTML = `${STYLE}<ha-card><div class="wrap">
+      <header></header><div class="notice" role="status"></div>
+      <main>
+        <section class="map" aria-label="Mesh topology">
+          <div class="tools"><div class="segments">${Object.entries(METRICS).map(([key, m]) =>
+            `<button data-metric="${key}">${icon(m.icon)}${m.name}</button>`).join("")}</div>
+            <div class="zoom">${[["out", "minus", "Zoom out"], ["reset", "image-filter-center-focus", "Reset map"], ["in", "plus", "Zoom in"]]
+              .map(([action, glyph, label]) => `<button data-zoom="${action}" title="${label}" aria-label="${label}">${icon(glyph)}</button>`).join("")}</div>
+          </div>
+          <div class="viewport"><div class="scene"></div></div>
+          <div class="legend"></div>
+        </section>
+        <aside></aside>
+      </main>
+      <section class="table">
+        <div class="toolbar"><div class="tabs">${["links", "devices"].map((tab) =>
+          `<button data-tab="${tab}">${icon(tab === "links" ? "link-variant" : "devices")}${tab === "links" ? "Links" : "Devices"} <span></span></button>`).join("")}</div>
+          <div class="controls"><label class="search">${icon("magnify")}<input type="search" name="query" aria-label="Search devices" placeholder="Search devices"></label>
+          <label class="choice">${icon("filter-variant")}<select name="filter" aria-label="Filter results"></select>${icon("chevron-down")}</label>
+          <label class="choice">${icon("sort")}<select name="sort" aria-label="Sort results"></select>${icon("chevron-down")}</label></div>
+        </div>
+        <div class="results"></div>
+      </section>
     </div></ha-card>`;
+    this._controls();
+    const viewport = this._el(".viewport");
+    this._resize.observe(viewport);
+    // Touch uses native scrolling. Let mouse users drag a zoomed map, too.
+    viewport.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "mouse" || e.button || !viewport.classList.contains("pannable")) return;
+      const left = viewport.scrollLeft, top = viewport.scrollTop;
+      viewport.onpointermove = (move) => {
+        if (!move.buttons) { viewport.onpointermove = null; return; }
+        if (Math.hypot(move.clientX - e.clientX, move.clientY - e.clientY) < 5) return;
+        viewport.setPointerCapture(e.pointerId);
+        viewport.scrollTo(left + e.clientX - move.clientX, top + e.clientY - move.clientY);
+      };
+      viewport.onpointerup = viewport.onpointercancel = () => { viewport.onpointermove = null; };
+    });
   }
 
   _header() {
-    const nodes = Object.values(this._byId);
-    const routers = nodes.filter((n) => n.router).length;
-    const ends = nodes.length - routers;
-    const measured = this._links.filter((l) => l.worst != null);
-    const worst = measured.sort((a, b) => a.worst - b.worst)[0];
-    const issues = this._links.filter((l) => l.issue).length + nodes.filter((n) => n.issue).length;
     const { network, updated } = this._state.attributes;
-    const age = updated ? Math.max(0, Math.round((Date.now() / 1000 - updated) / 60)) : null;
-    const ago = age == null ? "" : age === 0 ? "just now" : `${age} min ago`;
-    return `<div class="head">
-      <div class="title">
-        <div class="h">${esc(this._config.title ?? "Thread mesh")}</div>
-        <div class="sub">${esc(network ?? "")}${network && ago ? " · " : ""}${ago ? `updated ${ago}` : ""}</div>
-      </div>
-      <div class="stats">
-        <div class="stat"><b>${routers}</b><span>routers</span></div>
-        <div class="stat"><b>${ends}</b><span>end devices</span></div>
-        <div class="stat"><b>${this._links.length}</b><span>links</span></div>
-        <div class="stat ${worst ? worst.level : ""}" ${worst ? `data-link="${worst.key}"` : ""}>
-          <b>${worst ? worst.worst : "–"}<small> dBm</small></b><span>weakest link</span></div>
-        <div class="stat ${issues ? "bad" : "good"}"><b>${issues}</b><span>${issues === 1 ? "issue" : "issues"}</span></div>
-      </div>
-    </div>`;
+    const time = updated ? new Date(updated * 1000) : new Date(this._state.last_updated);
+    this._el("header").innerHTML = `<div class="brand">${icon("graph-outline")}</div>
+      <div class="title"><h1>${esc(this._config.title ?? "Thread mesh")}</h1>
+        <div class="network"><i></i>${esc(network || this._state.entity_id)}</div></div>
+      <span class="updated"><span>Updated </span><ha-relative-time></ha-relative-time></span>
+      <button class="outline refresh" data-refresh aria-label="Refresh network" ${this._pending ? "disabled" : ""}>
+        ${icon("refresh")}<span>${this._pending ? "Refreshing…" : "Refresh"}</span></button>`;
+    const relative = this._el("ha-relative-time");
+    relative.hass = this._hass;
+    relative.datetime = time;
+    relative.title = time.toLocaleString();
   }
 
-  _focus() {
-    const sel = this._sel;
-    if (!sel) return null;
-    if (sel.node) {
-      const ids = new Set([sel.node]);
-      const keys = new Set();
-      for (const l of this._byId[sel.node]?.links ?? []) {
-        ids.add(l.a); ids.add(l.b); keys.add(l.key);
-      }
-      return { ids, keys };
+  _selected() {
+    return this._devices?.get(this._selection) || this._links?.find((l) => l.key === this._selection);
+  }
+
+  _map(center = false) {
+    const viewport = this._el(".viewport");
+    if (!viewport?.clientWidth) return;
+    const metric = this._metric;
+    const m = METRICS[metric];
+    for (const el of this.shadowRoot.querySelectorAll("[data-metric]")) el.setAttribute("aria-pressed", el.dataset.metric === metric);
+    this._el('[data-zoom="out"]').disabled = this._zoom <= 1;
+    this._el('[data-zoom="in"]').disabled = this._zoom >= 2.5;
+    this._el(".legend").innerHTML = `<b>${m.unit}</b>` + m.ranges.map((range, i) =>
+      `<span><i class="${LEVELS[i]}"></i>${esc(range)}</span>`).join("") + `<span class="child-key">Child link</span>`;
+    const scene = this._el(".scene");
+    if (!this._devices.size) {
+      scene.removeAttribute("style");
+      scene.innerHTML = `<div class="empty">No devices reported in this poll.</div>`;
+      return;
     }
-    const l = this._links.find((x) => x.key === sel.link);
-    return l ? { ids: new Set([l.a, l.b]), keys: new Set([l.key]) } : null;
-  }
-
-  _svg() {
-    const pos = this._pos;
-    const focus = this._focus();
-    const dim = (on) => (focus && !on ? " dim" : "");
-    let edges = "";
-    let labels = "";
-    const order = [...this._links].sort((a, b) => b.child - a.child);
-    for (const l of order) {
-      const p = pos[l.a];
-      const q = pos[l.b];
-      if (!p || !q) continue;
-      const on = focus?.keys.has(l.key);
-      edges += `<line class="edge ${l.level}${l.child ? " child" : ""}${dim(on)}${on ? " on" : ""}"
-        data-link="${l.key}" x1="${p.x}" y1="${p.y}" x2="${q.x}" y2="${q.y}"/>
-        <line class="hit" data-link="${l.key}" x1="${p.x}" y1="${p.y}" x2="${q.x}" y2="${q.y}"/>`;
-      if (!l.child && l.worst != null && this._links.length <= 40) {
-        const t = 0.36;
-        const x = p.x + (q.x - p.x) * t;
-        const y = p.y + (q.y - p.y) * t;
-        labels += `<g class="elabel${dim(on)}" data-link="${l.key}" transform="translate(${x},${y})">
-          <rect x="-17" y="-9" width="34" height="18" rx="9"/><text class="${l.level}" dy="4">${l.worst}</text></g>`;
-      }
+    const graph = layout(this._devices, viewport.clientWidth, viewport.clientHeight, this._zoom);
+    const { pos, width, height, small, nodeWidth } = graph;
+    const selected = this._selected();
+    const focused = (l) => !selected || selected === l || selected.links?.includes(l);
+    const active = (n) => !selected || selected === n || n.links.some(focused);
+    const lanes = this._links.map((l) => ({ l, p: pos.get(l.a), q: pos.get(l.b) })).sort((a, b) => a.l.key.localeCompare(b.l.key));
+    const value = (l) => metric === "errors" ? pct(l.errors) : fmt(l[metric]);
+    const title = (l) => esc(`${l.name}: ${value(l)} ${metric === "errors" ? "frame errors" : m.unit}`);
+    scene.style.width = `${width}px`;
+    scene.style.height = `${height}px`;
+    scene.classList.toggle("compact", small);
+    scene.style.setProperty("--node-w", `${nodeWidth}px`);
+    const edges = lanes.map(({ l, p, q }) => `<g class="edge ${level(l[metric], metric)}${l.child ? " child" : ""}${focused(l) ? "" : " dim"}${selected === l ? " selected" : ""}" data-pick="${esc(l.key)}">
+      <title>${title(l)}</title><path d="M${p.x},${p.y} L${q.x},${q.y}"/><path class="hit" d="M${p.x},${p.y} L${q.x},${q.y}"/></g>`).join("");
+    const labels = edgeLabels(lanes, graph).map(({ l, x, y }) =>
+      `<button class="badge ${level(l[metric], metric)}${focused(l) ? "" : " dim"}" style="left:${x}px;top:${y}px" data-pick="${esc(l.key)}" aria-label="${title(l)}" title="${title(l)}">${value(l)}</button>`).join("");
+    const nodes = [...this._devices.values()].map((n) => {
+      const p = pos.get(n.id);
+      const sub = `${n.border ? ROLE[n.role] || n.kind : n.kind}${n.router_id != null ? ` · ID ${n.router_id}` : ""}`;
+      return `<button class="node ${n.border ? "border" : ""}${active(n) ? "" : " dim"}${selected === n ? " selected" : ""}"
+        style="left:${p.x}px;top:${p.y}px" data-pick="${esc(n.id)}" title="${esc(`${n.name} · ${sub}`)}">
+        <span class="glyph">${icon(n.icon)}</span><span class="caption"><b>${esc(n.name)}</b><small>${esc(sub)}</small></span>
+        ${n.issue ? `<span class="warning">${icon("alert-circle")}</span>` : ""}</button>`;
+    }).join("");
+    scene.innerHTML = `<svg width="${width}" height="${height}" aria-hidden="true">${edges}</svg>${labels}${nodes}`;
+    const pannable = width > viewport.clientWidth + 1 || height > viewport.clientHeight + 1;
+    viewport.classList.toggle("pannable", pannable);
+    if (pannable && center) {
+      const anchor = selected?.id || this._state.attributes.border_router;
+      const point = selected?.key ? { x: (pos.get(selected.a).x + pos.get(selected.b).x) / 2,
+        y: (pos.get(selected.a).y + pos.get(selected.b).y) / 2 } : pos.get(anchor) || pos.values().next().value;
+      viewport.scrollTo(point.x - viewport.clientWidth / 2, point.y - viewport.clientHeight / 2);
     }
-    let nodes = "";
-    for (const n of Object.values(this._byId)) {
-      const p = pos[n.id];
-      const on = !focus || focus.ids.has(n.id);
-      const sel = this._sel?.node === n.id;
-      const r = n.br ? 22 : n.router ? 17 : 9;
-      const cls = `node${n.br ? " br" : n.router ? " router" : n.role === "sleepy" ? " sleepy" : " end"}${
-        sel ? " sel" : ""}${on ? "" : " dim"}`;
-      const inner = n.router
-        ? `<text class="rid" dy="4">${n.br ? "BR" : n.router_id ?? ""}</text>` : "";
-      const warn = n.issue ? `<circle class="warn" cx="${r * 0.72}" cy="${-r * 0.72}" r="4.5"/>` : "";
-      const sub = n.area || (n.router ? ROLE[n.role] : "");
-      nodes += `<g class="${cls}" data-node="${esc(n.id)}" transform="translate(${p.x},${p.y})">
-        <title>${esc(n.name)}</title>
-        ${sel ? `<circle class="halo" r="${r + 7}"/>` : ""}
-        <circle class="dot" r="${r}"/>${inner}${warn}
-        <text class="label" y="${r + 15}">${esc(clip(n.name, n.router ? 24 : 15))}</text>
-        ${sub ? `<text class="area" y="${r + 28}">${esc(clip(sub, n.router ? 24 : 16))}</text>` : ""}
-      </g>`;
-    }
-    return `<svg viewBox="${this._box.join(" ")}" preserveAspectRatio="xMidYMid meet">
-      <g>${edges}</g><g>${labels}</g><g>${nodes}</g></svg>`;
   }
 
-  _legend() {
-    return `<div class="legend">
-      <span><i class="sw good"></i>≥ −70</span><span><i class="sw fair"></i>−71…−80</span>
-      <span><i class="sw weak"></i>−81…−88</span><span><i class="sw bad"></i>&lt; −88 dBm</span>
-      <span class="sep"></span>
-      <span><i class="shape br"></i>Border router</span><span><i class="shape router"></i>Router</span>
-      <span><i class="shape sleepy"></i>Sleepy</span>
-    </div>`;
-  }
-
-  _meter(label, rssi, lq, err) {
-    const lv = level(rssi, lq);
-    const pct = rssi == null ? 0 : Math.max(4, Math.min(100, ((rssi + 100) / 60) * 100));
-    const extra = [lq != null ? `LQ ${lq}` : null, err != null ? `${err}% err` : null]
-      .filter(Boolean).join(" · ");
-    return `<div class="meter">
-      <div class="mlabel">${label}</div>
-      <div class="bar"><i class="${lv}" style="width:${pct}%"></i></div>
-      <div class="mval ${lv}">${rssi ?? "–"}</div>
-      <div class="mextra${(err ?? 0) >= BAD_ERR ? " hot" : ""}">${extra}</div>
-    </div>`;
-  }
-
-  _linkBody(l, from, short) {
-    const a = from && l.b === from ? l.b : l.a;
-    const b = a === l.a ? l.b : l.a;
-    const side = (x) => (x === l.a ? [l.a_rssi, l.a_lq, l.a_err] : [l.b_rssi, l.b_lq, l.b_err]);
-    const label = (x) => (short ? `at ${esc(clip(this._name(x), 18))}` : `${esc(clip(this._name(x), 20))} hears`);
-    return this._meter(label(a), ...side(a)) + this._meter(label(b), ...side(b));
+  _overview() {
+    const nodes = [...this._devices.values()];
+    const routers = nodes.filter((n) => n.router).length;
+    const counts = LEVELS.map((name) => this._links.filter((l) => level(l.signal) === name).length);
+    const issues = [...nodes.filter((n) => n.issue), ...this._links.filter((l) => l.issue)
+      .sort((a, b) => Number(b.severe) - Number(a.severe) || weakest(a, b))];
+    return `<div class="summary"><h2>Network overview</h2>
+      <div class="stats">${[[routers, "Routers"], [nodes.length - routers, "End devices"], [this._links.length, "Links"]]
+        .map(([count, name]) => `<div><strong>${count}</strong><small>${name}</small></div>`).join("")}</div>
+      <h3>Signal strength</h3>
+      <div class="distribution">${counts.map((count, i) => count ? `<i class="${LEVELS[i]}" style="flex:${count}"></i>` : "").join("")}</div>
+      <div class="breakdown">${counts.map((count, i) => count || i !== 4 ? `<span><i class="${LEVELS[i]}"></i>${i === 4 ? "No RSSI" : LEVELS[i]} <b>${count}</b></span>` : "").join("")}</div>
+      </div><div class="attention"><h2>Needs attention <span class="count">${issues.length}</span></h2>
+      ${issues.map((item) => `<button class="alert" data-pick="${esc(item.id ?? item.key)}">
+        <span class="${item.id || item.severe ? "poor" : "weak"}">${icon(item.id ? "access-point-off" : item.severe ? "alert-circle-outline" : "alert-outline")}</span>
+        <span><b>${esc(item.name)}</b><small>${esc(item.issue)}</small></span>${icon("chevron-right")}</button>`).join("") ||
+        `<div class="calm">${icon("information-outline")}${counts.slice(0, 4).some(Boolean) ? "No issues detected in this poll." : "No signal measurements reported."}</div>`}
+      </div>`;
   }
 
   _detail() {
-    const sel = this._sel;
-    if (sel?.node && this._byId[sel.node]) return this._nodeDetail(this._byId[sel.node]);
-    const link = sel?.link && this._links.find((l) => l.key === sel.link);
-    if (link) {
-      return `<div class="dhead"><div>
-          <div class="dname">${esc(this._name(link.a))} <span class="arrow">⇄</span> ${esc(this._name(link.b))}</div>
-          <div class="dsub">${link.child ? "Parent and child" : "Router link"} · <span class="${link.level}">${LEVEL_TEXT[link.level]}</span></div>
-        </div><button class="x" data-clear>✕</button></div>
-        ${this._linkBody(link, null, true)}`;
+    const panel = this._el("aside");
+    const item = this._selected();
+    const y = panel.scrollTop;
+    panel.innerHTML = !item ? this._overview() : `<div class="detail">
+      <div class="back"><button data-back>${icon("arrow-left")} ${this._previous ? "Device" : "Overview"}</button>
+        <button data-close aria-label="Close details">${icon("close")}</button></div>
+      ${item.id ? this._device(item) : this._link(item)}</div>`;
+    panel.scrollTop = y;
+  }
+
+  _history(entityId, text = "History") {
+    return entityId ? `<button class="history" data-history="${esc(entityId)}">${icon("chart-timeline-variant")} ${text}</button>` : "";
+  }
+
+  _device(n) {
+    const facts = [["Router ID", n.router_id], ["RLOC16", n.rloc16], ["Parent", this._devices.get(n.parent)?.name],
+      ["Children", n.children], ["Vendor", n.vendor], ["Matter", n.matter], ["OTBR", n.otbr], ["Address", n.id]];
+    return `<div class="device-title"><span class="glyph">${icon(n.icon)}</span><div><h2>${esc(n.name)}</h2>
+      <small>${esc([n.kind, n.border && ROLE[n.role], n.area].filter(Boolean).join(" · "))}</small></div></div>
+      ${n.issue ? `<div class="poor">${esc(n.issue)}</div>` : ""}
+      <div class="actions">${n.deviceId ? `<a href="/config/devices/device/${encodeURIComponent(n.deviceId)}">${icon("open-in-new")} Device</a>` : ""}${this._history(n.sensor, "Signal history")}</div>
+      <dl>${facts.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+      <h3>Connections · ${n.links.length}</h3>
+      ${n.links.map((l) => `<button class="peer" data-pick="${esc(l.key)}">${esc(this._devices.get(peerOf(l, n.id)).name)}
+        <b class="${level(l.signal)}">${fmt(l.signal, " dBm")}</b>${icon("chevron-right")}</button>`).join("")}`;
+  }
+
+  _link(l) {
+    return `<h2>${esc(l.name)}</h2><small>${l.child ? "Parent and child" : "Router link"}</small>
+      ${["a", "b"].map((side) => {
+        const n = this._devices.get(l[side]);
+        const rssi = l[`${side}_rssi`], lq = l[`${side}_lq`], err = l[`${side}_err`];
+        return `<div class="direction">
+          <button class="receiver" data-pick="${esc(n.id)}">${icon(n.icon)} ${esc(n.name)} ${icon("chevron-right")}</button>
+          <small>Receiving from ${esc(this._devices.get(peerOf(l, n.id)).name)}</small>
+          <div class="reading"><strong class="${level(rssi)}">${fmt(rssi, " dBm")}</strong>${this._history(l[`${side}_sensor`])}</div>
+          ${this._bar(rssi)}<div class="metrics"><span>Link quality <b class="${level(lq, "quality")}">${fmt(lq, "/3")}</b></span>
+            <span>Frame errors <b class="${level(err, "errors")}">${pct(err)}</b></span></div>
+          ${rssi == null ? "<small>No RSSI reported in this direction.</small>" : ""}</div>`;
+      }).join("")}
+      ${!l.a_sensor && !l.b_sensor ? `<small>For history, enable “Signal sensor for every link direction” in the Thread Mesh options.</small>` : ""}`;
+  }
+
+  _controls() {
+    const links = this._tab === "links";
+    const values = {
+      filter: links ? { all: "All links", issues: "Issues only", router: "Router links", child: "Child links" }
+        : { all: "All devices", issues: "Issues only", router: "Routers", child: "End devices" },
+      sort: links ? { weak: "Weakest first", strong: "Strongest first", errors: "Most errors", name: "Name" }
+        : { name: "Name", area: "Area", weak: "Weakest first", links: "Most links" },
+    };
+    for (const [name, options] of Object.entries(values)) {
+      const el = this._el(`[name="${name}"]`);
+      el.innerHTML = Object.entries(options).map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
+      el.value = this._options[name];
     }
-    const issues = [
-      ...Object.values(this._byId).filter((n) => n.issue).map((n) => ({
-        html: `<b>${esc(n.name)}</b> ${n.matter === "offline" ? "is offline" : "did not answer"}`,
-        attr: `data-node="${esc(n.id)}"`,
-      })),
-      ...this._links.filter((l) => l.issue).sort((a, b) => (a.worst ?? 0) - (b.worst ?? 0)).map((l) => ({
-        html: `<b>${esc(this._name(l.a))}</b> ⇄ <b>${esc(this._name(l.b))}</b>
-          <span class="${l.level}">${l.worst ?? "–"} dBm</span>${(l.err ?? 0) >= BAD_ERR ? ` · <span class="hot">${l.err}% err</span>` : ""}`,
-        attr: `data-link="${l.key}"`,
-      })),
-    ];
-    return `<div class="dname">Overview</div>
-      <div class="dsub">Select a device or link on the map for details.</div>
-      <div class="section">${issues.length ? "Needs attention" : "All links look healthy"}</div>
-      ${issues.map((i) => `<div class="issue" ${i.attr}>${i.html}</div>`).join("")}`;
+    this._el("input").value = this._options.query;
   }
 
-  _nodeDetail(n) {
-    const kind = n.br ? "Border router" : ROLE[n.role] ?? n.role;
-    const facts = [
-      ["Router ID", n.router_id],
-      ["RLOC16", n.rloc16],
-      ["Parent", n.parent ? this._name(n.parent) : null],
-      ["Children", n.children],
-      ["Vendor", n.vendor],
-      ["Matter", n.matter],
-      ["Ext. address", n.id],
-    ].filter(([, v]) => v != null && v !== "");
-    const links = [...n.links].sort((a, b) => a.child - b.child || (a.worst ?? 0) - (b.worst ?? 0));
-    return `<div class="dhead"><div>
-        <div class="dname">${esc(n.name)}</div>
-        <div class="dsub">${esc(kind)}${n.area ? ` · ${esc(n.area)}` : ""}</div>
-      </div><button class="x" data-clear>✕</button></div>
-      <dl>${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-      ${n.device_id ? `<a class="open" href="/config/devices/device/${esc(n.device_id)}">Open device</a>` : ""}
-      <div class="section">Links</div>
-      ${links.map((l) => {
-        const peer = l.a === n.id ? l.b : l.a;
-        return `<div class="dlink" data-link="${l.key}"><div class="dpeer">${l.child ? "↳" : "⇄"} ${esc(this._name(peer))}</div>
-          ${this._linkBody(l, n.id, true)}</div>`;
-      }).join("") || `<div class="dsub">No links reported.</div>`}`;
+  _bar(rssi) {
+    const fill = rssi == null ? 0 : Math.max(4, Math.min(100, ((rssi + 100) / 60) * 100));
+    return `<span class="track"><i class="${level(rssi)}" style="width:${fill}%"></i></span>`;
   }
 
-  _list() {
-    const f = this._filter;
-    const rows = this._links
-      .filter((l) => f === "all" || (f === "child" ? l.child : !l.child))
-      .sort((a, b) => (a.worst ?? 1) - (b.worst ?? 1));
-    const focus = this._focus();
-    const chip = (id, text) => `<button class="chip${f === id ? " on" : ""}" data-filter="${id}">${text}</button>`;
-    return `<div class="list">
-      <div class="lhead"><div class="section">Links · weakest first</div>
-        <div class="chips">${chip("all", "All")}${chip("router", "Routers")}${chip("child", "Children")}</div></div>
-      ${rows.map((l) => `<div class="row${focus && !focus.keys.has(l.key) ? " dim" : ""}" data-link="${l.key}">
-        <div class="pair"><i class="dotlv ${l.level}"></i>
-          <span>${esc(this._name(l.a))}</span><span class="arrow">${l.child ? "→" : "⇄"}</span><span>${esc(this._name(l.b))}</span></div>
-        ${this._linkBody(l, null, true)}
-      </div>`).join("")}
-    </div>`;
+  _rows() {
+    const { query, filter, sort } = this._options;
+    const q = query.trim().toLowerCase();
+    const links = this._tab === "links";
+    const matches = (n) => [n.name, n.area, n.id, n.rloc16, n.kind].some((v) => v?.toLowerCase().includes(q));
+    const items = (links ? this._links : [...this._devices.values()]).filter((x) => {
+      if (q && !(links ? matches(this._devices.get(x.a)) || matches(this._devices.get(x.b)) : matches(x))) return false;
+      if (filter === "issues") return x.issue || (!links && x.links.some((l) => l.issue));
+      if (filter === "all") return true;
+      return (filter === "child") === (links ? x.child : !x.router);
+    });
+    items.sort({ weak: weakest, strong: (a, b) => (b.signal ?? -Infinity) - (a.signal ?? -Infinity), name: byName,
+      area: (a, b) => (a.area ?? "").localeCompare(b.area ?? "") || byName(a, b),
+      errors: (a, b) => (b.errors ?? -1) - (a.errors ?? -1), links: (a, b) => b.links.length - a.links.length }[sort]);
+    for (const tab of this.shadowRoot.querySelectorAll("[data-tab]")) {
+      const on = tab.dataset.tab === this._tab;
+      tab.setAttribute("aria-pressed", on);
+      const total = tab.dataset.tab === "links" ? this._links.length : this._devices.size;
+      tab.querySelector("span").textContent = on && items.length !== total ? `${items.length}/${total}` : total;
+    }
+    const head = links ? ["Device A", "Device B", "At A · dBm", "At B · dBm", "Max errors"] : ["Device", "Role", "Area", "Signal · dBm", "Links"];
+    this._el(".results").innerHTML = `<div class="row heading">${head.map((h) => `<span>${h}</span>`).join("")}</div>` +
+      (items.map((x) => `<button class="row ${links ? "link" : "device"}${this._selected() === x ? " current" : ""}" data-pick="${esc(x.key ?? x.id)}">
+        ${links ? this._linkRow(x) : this._deviceRow(x)}${icon("chevron-right")}</button>`).join("") ||
+        `<div class="empty">No matching ${this._tab}.${q || filter !== "all" ? '<button class="outline" data-reset>Clear filters</button>' : ""}</div>`);
   }
 
-  // ---------- interaction ----------
+  _name(n) {
+    return `<span class="name">${icon(n.icon)}<b>${esc(n.name)}</b></span>`;
+  }
 
-  _click(e) {
-    const t = e.composedPath().find((el) => el instanceof Element && el.dataset
-      && ("node" in el.dataset || "link" in el.dataset || "clear" in el.dataset || "filter" in el.dataset));
-    if (!t) {
-      if (e.composedPath().some((el) => el.tagName === "svg")) {
-        this._sel = null;
-        this._render();
-      }
+  _strength(v, label) {
+    return `<span class="strength"><small>${label}</small>${this._bar(v)}<b class="${level(v)}">${fmt(v)}</b></span>`;
+  }
+
+  _linkRow(l) {
+    return `${this._name(this._devices.get(l.a))}<span class="pair">${icon(l.child ? "source-branch" : "swap-horizontal")}${this._name(this._devices.get(l.b))}</span>
+      ${this._strength(l.a_rssi, "At A")}${this._strength(l.b_rssi, "At B")}
+      <span class="last ${l.errors >= 20 ? "poor" : ""}"><small>Errors</small>${pct(l.errors)}</span>`;
+  }
+
+  _deviceRow(n) {
+    return `${this._name(n)}<span class="role ${n.issue ? "poor" : ""}">${esc(n.issue || n.kind)}</span><span class="area">${esc(n.area || "—")}</span>
+      ${this._strength(n.signal, "dBm")}<span class="last">${n.links.length}<small>links</small></span>`;
+  }
+
+  _select(key, back = false) {
+    const current = this._selected();
+    this._previous = !back && current?.id && key?.includes(":") ? current.id : null;
+    this._selection = key === this._selection ? null : key;
+    const panel = this._el("aside");
+    const keyboard = this.shadowRoot.activeElement?.matches(":focus-visible");
+    panel.scrollTop = 0;
+    this._map(!!this._selection);
+    this._detail();
+    this._rows();
+    if (this._selection) {
+      const rect = panel.getBoundingClientRect();
+      if (rect.top < 56 || rect.bottom > window.innerHeight) panel.scrollIntoView({ block: "start" });
+      if (keyboard) this._el("[data-back]")?.focus({ preventScroll: true });
+    } else if (this._origin) {
+      const source = this._el(this._origin);
+      if (keyboard) source?.focus({ preventScroll: true });
+      source?.scrollIntoView({ block: "nearest" });
+      this._origin = null;
+    }
+  }
+
+  async _refresh() {
+    if (this._pending) return;
+    this._pending = true;
+    this._header();
+    this._el(".notice").textContent = "";
+    try {
+      await this._hass.callService("homeassistant", "update_entity", { entity_id: this._state.entity_id });
+    } catch {
+      if (this._el(".notice")) this._el(".notice").textContent = "Refresh failed. Check the border router and try again.";
+    } finally {
+      this._pending = false;
+      if (this._el("header")) this._header();
+    }
+  }
+
+  _click(event) {
+    const el = event.target.closest("button, [data-pick]");
+    if (!el) {
+      if (event.target.closest(".scene")) this._select(null);
       return;
     }
-    if ("filter" in t.dataset) this._filter = t.dataset.filter;
-    else if ("clear" in t.dataset) this._sel = null;
-    else if ("node" in t.dataset) this._sel = this._sel?.node === t.dataset.node ? null : { node: t.dataset.node };
-    else this._sel = this._sel?.link === t.dataset.link ? null : { link: t.dataset.link };
-    this._render();
-  }
-
-  _hover(e, on) {
-    const g = e.composedPath().find((el) => el instanceof Element && el.dataset?.link);
-    if (!g) return;
-    for (const el of this.shadowRoot.querySelectorAll(`[data-link="${g.dataset.link}"]`)) {
-      el.classList.toggle("hover", on);
+    const d = el.dataset;
+    if (d.pick) {
+      if (!this._selection || !el.closest("aside")) {
+        const parent = el.closest(".scene") ? ".scene" : el.closest("aside") ? "aside" : ".results";
+        this._origin = `${parent} button[data-pick="${CSS.escape(d.pick)}"]`;
+      }
+      this._select(d.pick);
     }
+    else if ("close" in d || "back" in d) this._select("back" in d ? this._previous : null, true);
+    else if (d.metric) { this._metric = d.metric; this._map(); }
+    else if (d.zoom) {
+      const viewport = this._el(".viewport");
+      const x = (viewport.scrollLeft + viewport.clientWidth / 2) / viewport.scrollWidth;
+      const y = (viewport.scrollTop + viewport.clientHeight / 2) / viewport.scrollHeight;
+      this._zoom = d.zoom === "reset" ? 1 : this._zoom + (d.zoom === "in" ? 0.25 : -0.25);
+      this._map(d.zoom === "reset");
+      if (d.zoom !== "reset") viewport.scrollTo(x * viewport.scrollWidth - viewport.clientWidth / 2,
+        y * viewport.scrollHeight - viewport.clientHeight / 2);
+    } else if (d.tab || "reset" in d) {
+      if (d.tab === this._tab) return;
+      this._tab = d.tab || this._tab;
+      this._options = { query: d.tab ? this._options.query : "", filter: "all", sort: this._tab === "links" ? "weak" : "name" };
+      this._controls();
+      this._rows();
+    } else if (d.history) {
+      this.dispatchEvent(new CustomEvent("hass-more-info", { bubbles: true, composed: true, detail: { entityId: d.history } }));
+    } else if ("refresh" in d) this._refresh();
   }
 }
 
 const STYLE = `<style>
   :host {
-    --good: var(--success-color, #43a047);
-    --fair: #c9a400;
-    --weak: var(--warning-color, #ef8a00);
-    --bad: var(--error-color, #db4437);
-    --none: var(--disabled-text-color, #9e9e9e);
-    --muted: var(--secondary-text-color);
-    --line: var(--divider-color, rgba(127,127,127,.2));
-    --soft: color-mix(in srgb, var(--primary-text-color) 5%, transparent);
+    --paper: var(--ha-card-background, var(--card-background-color, #fff));
+    --ink: color-mix(in srgb, var(--primary-text-color, #171e2b) 76%, #263f70);
+    --muted: color-mix(in srgb, var(--secondary-text-color, #637084) 63%, #597197);
+    --line: color-mix(in srgb, var(--ink) 12%, var(--paper));
+    --soft: color-mix(in srgb, var(--ink) 4%, var(--paper));
+    --accent: #355fdb; --wash: color-mix(in srgb, var(--accent) 9%, var(--paper));
+    --field: color-mix(in srgb, #6b92ce 6%, var(--paper));
+    --strong: #0ba679; --fair: #4286ed; --weak: #e89414; --poor: #e65361;
+    --shadow: 0 2px 4px #2039630a, 0 5px 14px #2039630b;
+    --mdc-icon-size: 18px; color-scheme: light;
   }
-  ha-card { display: block; overflow: hidden; }
-  .wrap { container-type: inline-size; }
-  .empty { padding: 24px; color: var(--muted); }
-  .good { color: var(--good); } .fair { color: var(--fair); } .weak { color: var(--weak); }
-  .bad { color: var(--bad); } .none { color: var(--none); } .hot { color: var(--bad); }
-
-  .head { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between;
-    padding: 20px 20px 16px; border-bottom: 1px solid var(--line); }
-  .h { font-size: 20px; font-weight: 500; }
-  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
-  .stats { display: flex; gap: 8px; flex-wrap: wrap; }
-  .stat { background: var(--soft); border-radius: 12px; padding: 8px 14px; min-width: 64px; }
-  .stat[data-link] { cursor: pointer; }
-  .stat b { display: block; font-size: 20px; font-weight: 600; color: var(--primary-text-color); }
-  .stat.good b, .stat.fair b, .stat.weak b, .stat.bad b { color: inherit; }
-  .stat small { font-size: 12px; font-weight: 400; }
-  .stat span { font-size: 12px; color: var(--muted); }
-
-  .main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; border-bottom: 1px solid var(--line); }
-  .map { position: relative; min-height: 380px; padding: 8px; }
-  svg { width: 100%; height: auto; max-height: 560px; display: block; user-select: none; }
-  .detail { border-left: 1px solid var(--line); padding: 18px; overflow: auto; max-height: 600px; }
-
-  .edge { stroke-width: 3.5; stroke-linecap: round; transition: opacity .15s, stroke-width .15s; }
-  .edge.child { stroke-width: 2; stroke-dasharray: 5 5; }
-  .edge.good { stroke: var(--good); } .edge.fair { stroke: var(--fair); } .edge.weak { stroke: var(--weak); }
-  .edge.bad { stroke: var(--bad); } .edge.none { stroke: var(--none); }
-  .edge.on, .edge.hover { stroke-width: 6; } .edge.child.on, .edge.child.hover { stroke-width: 3.5; }
-  .hit { stroke: transparent; stroke-width: 16; cursor: pointer; }
-  .elabel { cursor: pointer; transition: opacity .15s; }
-  .elabel rect { fill: var(--card-background-color, #fff); stroke: var(--line); }
-  .elabel text { font-size: 11px; font-weight: 600; text-anchor: middle; fill: currentColor; }
-  .node { cursor: pointer; transition: opacity .15s; }
-  .node .dot { fill: var(--card-background-color, #fff); stroke: var(--primary-color); stroke-width: 2.5; }
-  .node.br .dot { fill: var(--primary-color); }
-  .node.router .dot { fill: color-mix(in srgb, var(--primary-color) 18%, var(--card-background-color, #fff)); }
-  .node.sleepy .dot { stroke-dasharray: 3 2.5; stroke: var(--muted); }
-  .node.end .dot { stroke: var(--muted); }
-  .node:hover .dot { stroke-width: 4; }
-  .node .halo { fill: none; stroke: var(--primary-color); stroke-width: 2; opacity: .35; }
-  .node .rid { font-size: 11px; font-weight: 700; text-anchor: middle; fill: var(--primary-text-color); }
-  .node.br .rid { fill: var(--text-primary-color, #fff); }
-  .node .warn { fill: var(--bad); stroke: var(--card-background-color, #fff); stroke-width: 2; }
-  .node text.label, .node text.area { text-anchor: middle; paint-order: stroke; stroke: var(--card-background-color, #fff);
-    stroke-width: 4px; stroke-linejoin: round; }
-  .node text.label { font-size: 12.5px; font-weight: 500; fill: var(--primary-text-color); }
-  .node text.area { font-size: 10.5px; fill: var(--muted); }
-  .dim { opacity: .18; }
-
-  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; justify-content: center; font-size: 11.5px;
-    color: var(--muted); padding: 4px 8px 8px; }
-  .legend span { display: inline-flex; align-items: center; gap: 5px; }
-  .legend .sep { width: 1px; height: 12px; background: var(--line); }
-  .sw { width: 14px; height: 4px; border-radius: 2px; display: inline-block; }
-  .sw.good { background: var(--good); } .sw.fair { background: var(--fair); }
-  .sw.weak { background: var(--weak); } .sw.bad { background: var(--bad); }
-  .shape { width: 10px; height: 10px; border-radius: 50%; display: inline-block; border: 2px solid var(--primary-color); }
-  .shape.br { background: var(--primary-color); }
-  .shape.router { background: color-mix(in srgb, var(--primary-color) 18%, transparent); }
-  .shape.sleepy { width: 7px; height: 7px; border: 2px dashed var(--muted); }
-
-  .dhead { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
-  .dname { font-size: 16px; font-weight: 600; }
-  .dsub { color: var(--muted); font-size: 13px; margin: 2px 0 10px; }
-  .arrow { color: var(--muted); font-weight: 400; }
-  .x { border: 0; background: var(--soft); color: var(--muted); border-radius: 50%; width: 28px; height: 28px;
-    cursor: pointer; flex: none; }
-  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 8px 0 12px; font-size: 13px; }
-  dt { color: var(--muted); } dd { margin: 0; word-break: break-all; }
-  .open { display: inline-block; font-size: 13px; color: var(--primary-color); text-decoration: none; margin-bottom: 4px; }
-  .section { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted);
-    margin: 14px 0 8px; }
-  .issue { padding: 8px 10px; border-radius: 8px; background: var(--soft); margin-bottom: 6px; font-size: 13px;
-    cursor: pointer; }
-  .issue:hover, .dlink:hover { background: color-mix(in srgb, var(--primary-color) 10%, transparent); }
-  .dlink { padding: 8px 10px; border-radius: 8px; margin: 0 -10px 2px; cursor: pointer; }
-  .dpeer { font-size: 13px; font-weight: 500; margin-bottom: 4px; }
-
-  .meter { display: grid; grid-template-columns: minmax(90px, 150px) minmax(60px, 1fr) 34px minmax(0, 100px);
-    gap: 8px; align-items: center; font-size: 12px; min-height: 20px; }
-  .detail .meter { grid-template-columns: 1fr auto auto; gap: 2px 8px; margin-bottom: 8px; }
-  .detail .mlabel { grid-row: 1; grid-column: 1; }
-  .detail .mextra { grid-row: 1; grid-column: 2; }
-  .detail .mval { grid-row: 1; grid-column: 3; }
-  .detail .bar { grid-row: 2; grid-column: 1 / 4; }
-  .mlabel { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bar { height: 6px; border-radius: 3px; background: var(--soft); overflow: hidden; }
-  .bar i { display: block; height: 100%; border-radius: 3px; }
-  .bar i.good { background: var(--good); } .bar i.fair { background: var(--fair); }
-  .bar i.weak { background: var(--weak); } .bar i.bad { background: var(--bad); }
-  .mval { font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
-  .mextra { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
-
-  .list { padding: 4px 20px 16px; }
-  .lhead { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .chips { display: flex; gap: 6px; }
-  .chip { border: 1px solid var(--line); background: none; color: var(--primary-text-color); border-radius: 16px;
-    padding: 4px 12px; font: inherit; font-size: 12.5px; cursor: pointer; }
-  .chip.on { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
-  .row { display: grid; grid-template-columns: minmax(220px, 0.9fr) 1fr 1fr; gap: 6px 24px; align-items: center;
-    padding: 10px 8px; border-top: 1px solid var(--line); cursor: pointer; border-radius: 6px; transition: opacity .15s; }
-  .row:hover, .row.hover { background: var(--soft); }
-  .row .meter { grid-template-columns: 132px minmax(40px, 1fr) 30px 92px; }
-  .pair { display: flex; align-items: center; gap: 6px; font-size: 13.5px; font-weight: 500; min-width: 0; flex-wrap: wrap; }
-  .dotlv { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-  .dotlv.good { background: var(--good); } .dotlv.fair { background: var(--fair); }
-  .dotlv.weak { background: var(--weak); } .dotlv.bad { background: var(--bad); } .dotlv.none { background: var(--none); }
-  @container (max-width: 760px) {
-    .main { grid-template-columns: 1fr; }
-    .detail { border-left: 0; border-top: 1px solid var(--line); max-height: none; }
-    .map { min-height: 0; }
-    .head { padding: 16px; }
-    .stats { width: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); }
-    .list { padding: 4px 12px 12px; }
-    .row { grid-template-columns: 1fr; }
-    .row .meter { grid-template-columns: 1fr auto auto; gap: 2px 8px; }
-    .row .mlabel { grid-row: 1; grid-column: 1; } .row .mextra { grid-row: 1; grid-column: 2; }
-    .row .mval { grid-row: 1; grid-column: 3; } .row .bar { grid-row: 2; grid-column: 1 / 4; }
+  :host([dark]) {
+    color-scheme: dark; --accent: #98b7ff; --muted: #a0adc3;
+    --strong: #3bd3a4; --fair: #77adff; --weak: #ffc060; --poor: #ff8591;
+    --shadow: 0 4px 12px #0003;
   }
+  * { box-sizing: border-box; }
+  ha-card { display: block; color: var(--ink); overflow: hidden; }
+  .wrap { container-type: inline-size; font-size: 14px; line-height: 1.4; font-variant-numeric: tabular-nums; }
+  .strong { --tone: var(--strong); } .fair { --tone: var(--fair); } .weak { --tone: var(--weak); }
+  .poor { --tone: var(--poor); } .unknown { --tone: var(--muted); }
+  :is(.strong,.fair,.weak,.poor,.unknown) { color: color-mix(in srgb, var(--tone) 72%, var(--ink)); }
+  ha-icon { display: inline-flex; align-items: center; justify-content: center; width: var(--mdc-icon-size); height: var(--mdc-icon-size); flex: none; }
+  h1, h2, h3, b, strong { margin: 0; font-weight: 600; }
+  h1 { font-size: 23px; letter-spacing: -.6px; line-height: 1.25; }
+  h2 { font-size: 17px; letter-spacing: -.3px; }
+  h3 { font-size: 13px; }
+  small { display: block; font-size: 12px; color: var(--muted); }
+  button, select, input, a { color: inherit; font: inherit; border: 0; padding: 0; background: none; min-width: 0; }
+  button, select, a { cursor: pointer; }
+  button, a { display: inline-flex; align-items: center; justify-content: center; gap: 7px; text-align: left; text-decoration: none; }
+  button { border-radius: 8px; transition: background .15s, color .15s, opacity .15s, box-shadow .15s; }
+  button:disabled { cursor: default; color: var(--muted); opacity: .52; }
+  button:hover:not(:disabled), a:hover { color: var(--accent); background: var(--wash); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .empty { padding: 36px 20px; display: grid; justify-items: center; gap: 10px; color: var(--muted); text-align: center; }
+  .outline, .choice, .search { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 9px; height: 37px; padding: 0 12px; gap: 8px; font-size: 13px; }
+  .outline { font-weight: 500; }
+  header { display: flex; align-items: center; gap: 14px; margin: 24px 26px 22px; }
+  .brand, .glyph { display: inline-grid; flex-shrink: 0; place-items: center; border-radius: 11px; background: var(--wash); color: var(--accent); width: 38px; height: 38px; --mdc-icon-size: 22px; }
+  .brand { width: 48px; height: 48px; border-radius: 14px; --mdc-icon-size: 30px; }
+  .title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .network, .updated { font-size: 13px; color: var(--muted); }
+  .network { display: flex; align-items: center; gap: 7px; margin-top: 3px; }
+  .network i, .legend i, .breakdown i { background: var(--tone); width: 8px; height: 8px; border-radius: 100%; flex: none; }
+  .network i { width: 7px; height: 7px; background: var(--strong); box-shadow: 0 0 0 3px color-mix(in srgb, var(--strong) 10%, transparent); margin-left: 2px; }
+  .refresh:disabled ha-icon { animation: spin 1.5s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg) } }
+  .notice:not(:empty) { color: var(--poor); margin: 0 24px 12px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) clamp(332px, 30%, 400px); gap: 18px; margin: 0 24px; --map-h: clamp(536px, 45cqw, 610px); }
+  .map, aside { border: 1px solid var(--line); border-radius: 16px; min-width: 0; height: var(--map-h); overflow: hidden; }
+  .map { display: flex; flex-direction: column; background-color: var(--field);
+    background-image: radial-gradient(circle, color-mix(in srgb, var(--accent) 16%, transparent) .85px, transparent 1px);
+    background-size: 18px 18px; background-position: center; }
+  .tools, .legend { display: flex; align-items: center; gap: 10px; }
+  .tools { justify-content: space-between; padding: 16px 16px 3px; }
+  .segments, .zoom { display: flex; gap: 2px; padding: 3px; background: var(--paper); border: 1px solid var(--line); border-radius: 11px; box-shadow: 0 2px 5px #162b5006; }
+  .tools button { height: 32px; font-size: 13px; font-weight: 500; padding: 0 13px; color: var(--muted); }
+  .tools button[aria-pressed=true] { color: var(--accent); background: var(--wash); }
+  .zoom button { padding: 0; width: 32px; color: var(--ink); }
+  .legend { justify-content: center; gap: 8px 20px; padding: 14px 12px; color: var(--muted); font-size: 12px; background: var(--paper); border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .legend span, .breakdown span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend b { color: var(--ink); }
+  .legend i { height: 3px; width: 16px; border-radius: 3px; }
+  .child-key:before { content: ''; width: 18px; border-top: 2px dashed currentColor; }
+  .viewport { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
+  .pannable { cursor: grab; } .pannable:active { cursor: grabbing; }
+  .scene { position: relative; user-select: none; }
+  [data-pick] { scroll-margin-block: 72px 16px; }
+  .scene svg { display: block; }
+  .edge { stroke: var(--tone); stroke-width: 2.8; fill: none; cursor: pointer; stroke-linecap: round; transition: opacity .15s; }
+  .edge.child path:first-of-type { stroke-dasharray: 6 6; stroke-width: 2.2; }
+  .edge .hit { stroke: transparent; stroke-width: 18; }
+  .edge:is(:hover,.selected) path:first-of-type { stroke-width: 5; }
+  .edge.dim:not(:hover) { opacity: .12; }
+  .node.dim:not(:hover), .badge.dim:not(:hover) { opacity: .52; }
+  .edge.highlight path:first-of-type { stroke-width: 5; }
+  .node.highlight, .badge.highlight { box-shadow: 0 0 0 2px var(--tone, var(--accent)), var(--shadow); }
+  .node, .badge { position: absolute; transform: translate(-50%, -50%); background: var(--paper); }
+  .badge { height: 24px; min-width: 42px; font-size: 12px; font-weight: 650; padding: 0 8px; border-radius: 14px;
+    border: 1px solid color-mix(in srgb, var(--tone) 40%, var(--paper)); box-shadow: 0 1px 3px #0d295112; }
+  .badge:hover:not(:disabled) { background: var(--paper); box-shadow: 0 0 0 2px var(--tone); color: inherit; }
+  .node { justify-content: flex-start; width: var(--node-w); padding: 10px; gap: 8px; border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+  .node:hover:not(:disabled), .node.selected { background: var(--paper); box-shadow: 0 0 0 2px var(--accent), var(--shadow); }
+  .node.border { color: white; border-color: #3761d7; background: #3761d7; box-shadow: 0 4px 13px #294fc534, 0 0 0 6px #426efa14; }
+  .node.border:hover:not(:disabled), .node.border.selected { background: #284ebe; color: white; }
+  .border .glyph { color: #fff; background: #ffffff24; }
+  .border small { color: #e2ebff; }
+  .node .caption { min-width: 0; }
+  .node b { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: 13.5px; line-height: 1.23; }
+  .node small { margin-top: 2px; }
+  .warning { border-radius: 50%; background: var(--paper); color: var(--poor); position: absolute; right: -5px; top: -6px; display: flex; }
+  .compact .node { flex-direction: column; justify-content: center; text-align: center; gap: 2px; padding: 6px; min-height: 64px; border-radius: 11px; }
+  .compact .node b { font-size: 12px; }
+  .compact .glyph { background: none; height: 24px; }
+  .compact .node small { display: none; }
+  .compact .badge { font-size: 11.5px; min-width: 34px; height: 22px; padding: 0 5px; }
+  aside { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; scroll-margin-top: 72px; }
+  .summary, .attention, .detail { padding: 20px; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); margin: 16px 0 22px; }
+  .stats div { text-align: center; border-right: 1px solid var(--line); }
+  .stats div:last-child { border: none; }
+  .stats strong { font-size: 26px; line-height: 1.2; letter-spacing: -.5px; }
+  .stats small { margin-top: 3px; }
+  .distribution, .track { display: flex; height: 8px; border-radius: 5px; gap: 3px; overflow: hidden; margin: 10px 0; }
+  .distribution:empty, .track { background: var(--soft); }
+  .distribution i, .track i { background: var(--tone); }
+  .breakdown { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; text-transform: capitalize; }
+  .breakdown b { color: var(--ink); }
+  .attention { border-top: 1px solid var(--line); padding-bottom: 8px; }
+  .attention h2 { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .count, .tabs span { font-size: 12px; background: var(--soft); border-radius: 7px; min-width: 22px; padding: 2px 6px; text-align: center; font-weight: 600; }
+  .alert { display: grid; grid-template-columns: auto 1fr auto; width: calc(100% + 16px); margin: 0 -8px; padding: 13px 8px; gap: 10px; font-size: 13px; }
+  .alert + .alert { border-top: 1px solid var(--line); border-radius: 0; }
+  .alert b, .detail { overflow-wrap: anywhere; }
+  .alert b { font-weight: 500; }
+  .alert small { margin-top: 4px; }
+  .alert span:first-child { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 10px; background: color-mix(in srgb, var(--tone) 10%, transparent); }
+  .alert > ha-icon, .row > ha-icon, .peer ha-icon, .receiver ha-icon:last-child { color: var(--muted); }
+  .calm { display: flex; gap: 8px; margin-top: 15px; font-size: 13px; color: var(--muted); }
+  .detail h2 + small { margin-top: 4px; }
+  .back, .actions, .reading, .metrics, .device-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .back { margin: -6px -6px 14px; }
+  .back button, .history, .actions a { padding: 6px; font-size: 13px; color: var(--accent); font-weight: 500; }
+  .back button:last-child { color: var(--muted); }
+  .device-title { justify-content: flex-start; gap: 12px; }
+  .actions { justify-content: flex-start; flex-wrap: wrap; margin: 10px -6px; }
+  dl { display: grid; grid-template-columns: auto 1fr; font-size: 13px; gap: 6px 10px; border-block: 1px solid var(--line); padding: 14px 0; margin: 10px 0 16px; }
+  dt { color: var(--muted); } dd { margin: 0; text-align: right; }
+  .peer, .receiver { justify-content: flex-start; width: 100%; font-size: 13px; padding: 9px 0; }
+  .peer b, .receiver ha-icon:last-child { margin-left: auto; white-space: nowrap; }
+  .direction { margin-top: 15px; border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+  .direction + small, .direction small:last-child { margin-top: 10px; }
+  .receiver { font-size: 14px; font-weight: 600; padding: 0; margin-bottom: 3px; }
+  .reading { margin: 14px 0 5px; }
+  .reading strong { font-size: 19px; }
+  .track { height: 6px; margin: 6px 0; }
+  .track i { border-radius: 5px; }
+  .metrics { font-size: 12px; color: var(--muted); margin-top: 12px; }
+  .metrics b { margin-left: 3px; }
+  .table { margin: 18px 24px 24px; }
+  .toolbar, .tabs, .controls { display: flex; align-items: center; gap: 10px; }
+  .toolbar { justify-content: space-between; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+  .tabs { gap: 18px; }
+  .tabs button { padding: 14px 4px; border-radius: 0; font-size: 15px; font-weight: 500; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tabs button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+  .tabs button[aria-pressed=true] span { background: var(--wash); }
+  .choice, .search { position: relative; color: var(--muted); }
+  .search { padding: 0 10px; }
+  .search input { width: 150px; color: var(--ink); }
+  input::placeholder { color: var(--muted); opacity: 1; }
+  .choice { padding: 0; }
+  .choice ha-icon { position: absolute; pointer-events: none; left: 10px; }
+  .choice ha-icon:last-child { left: auto; right: 8px; --mdc-icon-size: 16px; }
+  select { appearance: none; padding: 0 28px 0 35px; color: var(--ink); height: 100%; field-sizing: content; }
+  option { background: var(--paper); color: var(--ink); }
+  .controls label:focus-within { border-color: var(--accent); }
+  .controls :focus { outline: none; }
+  .row { width: 100%; display: grid; grid-template-columns: 1.2fr 1.35fr 1fr 1fr .65fr 18px; column-gap: clamp(14px, 2.7cqw, 52px); align-items: center;
+    font-size: 13.5px; padding: 15px 12px; border-bottom: 1px solid var(--line); border-radius: 0; }
+  .row > * { min-width: 0; overflow-wrap: anywhere; }
+  .row.current, .row.highlight { background: var(--wash); }
+  .heading { color: var(--muted); font-size: 12px; font-weight: 500; padding-block: 11px; background: var(--soft); }
+  .name, .pair, .strength, .last { display: flex; align-items: center; gap: 9px; }
+  .name b { font-weight: 500; }
+  .name ha-icon, .pair > ha-icon { color: var(--muted); }
+  .pair { position: relative; }
+  .pair > ha-icon { position: absolute; right: calc(100% + 1.4cqw); --mdc-icon-size: 16px; }
+  .strength .track { flex: 1; }
+  .strength b { min-width: 32px; text-align: right; }
+  .row small { display: none; }
+  @container (max-width: 1040px) {
+    main { margin: 0 16px; gap: 14px; grid-template-columns: minmax(0, 1fr) 312px; --map-h: 570px; }
+    header { margin: 18px; } .table { margin: 14px 16px; }
+    .summary, .detail, .attention { padding: 16px; }
+    .legend { gap: 6px 12px; }
+    .tools button { padding: 0 9px; } .zoom button { padding: 0; }
+    .search input { width: 114px; }
+    .row { column-gap: 20px; font-size: 13px; }
+  }
+  @container (max-width: 895px) {
+    main { grid-template-columns: minmax(0, 1fr); --map-h: 530px; }
+    aside { height: auto; }
+    .summary { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; align-items: center; }
+    .summary h2, .summary .stats { grid-column: 1; }
+    .summary h3 { grid-column: 2; grid-row: 1; }
+    .summary .stats { margin: 12px 0 0; grid-row: 2 / 4; }
+    .attention { padding-bottom: 6px; }
+    .controls { width: 100%; margin-bottom: 12px; }
+    .search, .search input { flex: 1; }
+    .row { grid-template-columns: 1.3fr 1.3fr 1fr 1fr .75fr 16px; gap: 14px; padding-inline: 6px; }
+    .row .pair > ha-icon { display: none; }
+  }
+  @container (max-width: 670px) {
+    header { margin: 16px 14px; gap: 10px; }
+    .brand { width: 40px; height: 40px; border-radius: 11px; --mdc-icon-size: 25px; }
+    h1 { font-size: 19px; } h2 { font-size: 16px; }
+    .updated, .network { font-size: 12px; }
+    .refresh { padding: 0; width: 36px; height: 36px; }
+    .refresh span, .updated > span { display: none; }
+    main { margin: 0 10px; gap: 12px; --map-h: 594px; }
+    .map, aside { border-radius: 13px; }
+    .tools { padding: 10px 10px 2px; gap: 4px; }
+    .segments ha-icon { display: none; }
+    .tools button { font-size: 12px; }
+    .legend { gap: 5px 10px; font-size: 11.5px; padding: 11px 6px; }
+    .legend i { width: 9px; }
+    .legend span { gap: 4px; }
+    .legend .child-key { display: none; }
+    .summary { display: block; }
+    .summary .stats { margin: 12px 0 16px; }
+    .table { margin-inline: 12px; }
+    .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .controls .search { grid-column: 1 / -1; }
+    .choice select { width: 100%; }
+    .heading { display: none; }
+    .row { grid-template-columns: 1fr 1fr auto; gap: 12px; padding: 14px 4px; }
+    .row .name, .row .pair { align-self: start; gap: 5px; }
+    .row .pair > ha-icon { display: flex; right: calc(100% + 4px); }
+    .row .pair { margin-left: 9px; }
+    .row > ha-icon { grid-area: 1 / 3; justify-self: end; }
+    .row small { display: block; font-size: 11px; }
+    .row .last { flex-direction: column; gap: 0; align-items: flex-end; font-size: 12px; }
+    .row .strength { gap: 4px; font-size: 12px; }
+    .link .strength small { display: none; }
+    .link .strength::after { content: 'dBm'; font-size: 10px; color: var(--muted); }
+    .row .strength b { min-width: 26px; }
+    .row.device .name { grid-column: 1 / 3; }
+    .row.device .area { grid-column: 2; }
+    .row.device .last { grid-area: 2 / 3; }
+    .row.device .strength { grid-column: 1 / 3; }
+  }
+  @container (max-width: 380px) {
+    .tools button { padding: 0 7px; }
+    .zoom button { width: 27px; padding: 0; }
+    .legend { gap: 4px 7px; font-size: 11px; }
+    .choice { font-size: 12px; }
+    .updated { max-width: 65px; text-align: right; }
+    .breakdown { font-size: 11px; }
+  }
+  @container (max-width: 330px) {
+    .brand, .choice ha-icon:first-child, .row .name ha-icon { display: none; }
+    .tools button { padding: 0 4px; } .zoom button { padding: 0; width: 24px; }
+    .choice select { padding-left: 9px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>`;
 
 if (!customElements.get("thread-mesh-card")) {
   customElements.define("thread-mesh-card", ThreadMeshCard);
   window.customCards = window.customCards || [];
   window.customCards.push({
-    type: "thread-mesh-card",
-    name: "Thread Mesh",
-    description: "Thread mesh map with per-link signal in both directions.",
+    type: "thread-mesh-card", name: "Thread Mesh",
+    description: "Interactive Thread topology, device diagnostics and directional link history.",
   });
 }

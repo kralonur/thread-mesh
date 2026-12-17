@@ -48,8 +48,23 @@ The card is loaded automatically.
 type: custom:thread-mesh-card
 ```
 
-Each router lists its router links (⇄) and children (↳). **Here** is how the router
-hears the peer, **There** how the peer hears the router.
+The card finds the network sensor automatically. Set `entity` to choose a specific
+network or `title` to change the heading.
+
+- Switch the map between **Signal** (weaker RSSI), **Quality** (lower LQ, 0–3)
+  and **Errors** (higher frame error rate). Dashed lines connect children to
+  parents. A dash instead of a reading means neither end reported that metric.
+- Select a device to see its address, role, neighbors and signal history.
+  Select a link to see what each end receives. **At A** means A is the receiver.
+  With directional sensors enabled, each **History** button opens that receiver's
+  Home Assistant graph. One-sided links can have just one graph.
+- **Needs attention** flags diagnostic failures, offline devices, signals below
+  −80 dBm, LQ below 2, and frame error rates of 20% or more. These are indicators,
+  not proof that traffic is using a particular link.
+- Search **Links** or **Devices** by name, area, role or address. Use **Issues only**
+  to narrow the list. Zoom in and drag or scroll to explore a larger network.
+- **Refresh** requests a new poll from the integration. It can take up to
+  100 seconds while the border router waits for replies.
 
 ## Credits
 
