@@ -33,7 +33,7 @@ class ThreadMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(self, user_input=None):
         errors = {}
         if user_input is not None:
-            url = user_input[CONF_URL].rstrip("/")
+            url = user_input[CONF_URL].strip().rstrip("/")
             try:
                 node = await OtbrClient(async_get_clientsession(self.hass), url).node()
                 ext = str(node["extAddress"]).lower()
@@ -52,7 +52,7 @@ class ThreadMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
         default = (user_input or {}).get(CONF_URL) or next(
             (e.data.get("url") for e in self.hass.config_entries.async_entries("otbr")), ""
-        )
+        ).strip()
         schema = probatio.Schema({probatio.Required(CONF_URL, default=default): str}).extend(
             _options_schema(DEFAULT_INTERVAL, True).schema
         )

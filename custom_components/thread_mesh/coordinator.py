@@ -157,7 +157,7 @@ class MeshCoordinator(DataUpdateCoordinator[MeshData]):
             if ext is None:
                 return None
             record = registry.async_get_device_by_identifier(
-                get_node_device_identifier(server, node.node_id)
+                get_node_device_identifier(server, node.node_id), entries[0].entry_id
             )
             name = (record.name_by_user or record.name) if record else None
             info = MatterInfo(

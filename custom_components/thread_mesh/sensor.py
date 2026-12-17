@@ -105,7 +105,6 @@ class NodeSignal(CoordinatorEntity[MeshCoordinator], SensorEntity):
                 identifiers={(DOMAIN, ext)},
                 name=display_name(node),
                 model=node.vendor,
-                via_device=(DOMAIN, coordinator.config_entry.unique_id),
             )
 
     @property
