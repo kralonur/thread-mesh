@@ -1,0 +1,37 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Thread Mesh",
+        "description": "OpenThread Border Router REST API, usually on port 8081.",
+        "data": {
+          "url": "Border router URL",
+          "interval": "Polling interval",
+          "matter": "Also read Matter neighbor tables"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach the border router REST API at this URL."
+    },
+    "abort": {
+      "already_configured": "This border router is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "interval": "Polling interval",
+          "matter": "Also read Matter neighbor tables"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "network": { "name": "Thread devices" },
+      "signal": { "name": "Thread signal" }
+    }
+  }
+}

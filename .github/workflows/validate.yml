@@ -1,0 +1,41 @@
+name: Validate
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hassfest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: home-assistant/actions/hassfest@master
+
+  hacs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: hacs/action@main
+        with:
+          category: integration
+          comment: false
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/ruff-action@v3
+      - run: ruff format --check
+      - run: python3 -Im unittest discover -s tests -v
+      - run: node --check custom_components/thread_mesh/thread-mesh-card.js
+
+  home-assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: >-
+          docker run --rm --network none -v "$PWD:/repo:ro" -w /tmp
+          --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.2
+          /repo/tests/ha_smoke.py
