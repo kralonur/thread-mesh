@@ -129,7 +129,7 @@ class MeshTest(unittest.TestCase):
         self.assertEqual(len(data["nodes"]), 6)
         br = next(n for n in data["nodes"] if n["id"] == BR)
         self.assertEqual(br["router_id"], 58)
-        self.assertEqual(br["name"], "DIY OrangePi-C6 0005")
+        self.assertEqual(br["name"], "Border router")
         self.assertTrue(all({"a", "b", "a_rssi", "b_rssi"} <= set(link) for link in data["links"]))
 
 

@@ -58,7 +58,7 @@ class NetworkSensor(CoordinatorEntity[MeshCoordinator], SensorEntity):
     _attr_has_entity_name = True
     _attr_translation_key = "network"
     _attr_icon = "mdi:graph-outline"
-    _unrecorded_attributes = frozenset({"nodes", "links", "border_router", "updated"})
+    _unrecorded_attributes = frozenset({"nodes", "links", "border_router", "updated", "network"})
 
     def __init__(self, coordinator: MeshCoordinator) -> None:
         super().__init__(coordinator)
@@ -82,6 +82,7 @@ class NetworkSensor(CoordinatorEntity[MeshCoordinator], SensorEntity):
         return {
             **serialize(data.nodes, data.links),
             "border_router": data.border_router,
+            "network": self.coordinator.config_entry.title,
             "updated": data.updated,
         }
 

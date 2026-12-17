@@ -267,6 +267,8 @@ class Mesh:
 def display_name(node: Node) -> str:
     if node.name:
         return node.name
+    if node.border_router:
+        return "Border router"
     if node.vendor:
         return f"{node.vendor} {node.ext[-4:]}"
     return f"Thread {node.ext[-4:]}"
