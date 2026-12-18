@@ -1,14 +1,52 @@
 # Thread Mesh for Home Assistant
 
-Which router is your door sensor using? Can the router hear it as well as the sensor hears the router? **Thread Mesh** builds a map from Matter devices, an OpenThread Border Router (OTBR), or both. See the signal in each direction, rewind to an earlier scan and use signal sensors in automations.
+<p align="center">
+  <strong>See who hears whom on your Thread network.</strong><br>
+  Map device connections, compare signal in both directions and rewind to see what changed.
+</p>
 
-![Thread Mesh dashboard showing a weak patio door link and an 18 dB drop at the kitchen plug](docs/overview.png)
+<p align="center">
+  <a href="#try-the-demo">Try the demo</a> ·
+  <a href="#install"><strong>Install</strong></a> ·
+  <a href="#which-setup-do-i-need">Check compatibility</a> ·
+  <a href="#automations">Automate alerts</a> ·
+  <a href="#troubleshooting">Troubleshooting</a>
+</p>
 
-**Try it without hardware:** download or clone this repository and open [docs/demo.html](docs/demo.html) in your browser. Select **Rewind** to see the patio door's previous parent. Choose **Back to live → Kitchen plug ↔ Patio door** to compare the two directions, or **Routes → Desk lamp** to compare relays. The demo uses the real card with fictional data. No server or Home Assistant required. Append `#matter` to the file URL and reload to preview a network without OTBR access, or use `#large` to explore 64 devices. [Mobile preview](docs/mobile.png) · [Route walkthrough](docs/routes.gif)
+![Thread Mesh dashboard showing the patio door connected to the kitchen plug, with the weakest link highlighted in amber](docs/overview.png)
+
+**Why is the patio door sensor unreliable?** In the example above, the door hears the kitchen plug at **−64 dBm**, but the plug hears the door at just **−86 dBm**. That’s a 22 dB gap on the same link. Network Doctor shows that the signal at the plug dropped **18 dB** since the earlier scan. Use Rewind to check whether the door changed parents.
+
+| Question | Where to look |
+| :--- | :--- |
+| Which router is my sensor using? | **Map** · Follow the dashed line to its parent. Select the link to compare both receivers. |
+| What changed since this morning? | **Rewind** · Compare saved and live maps for new links, missing devices and parent changes. |
+| Does this keep happening? | **Network Doctor** · Check the readings behind signal drops, repeated parent switches and disappearances. |
+| Can I unplug this router? | **Outage preview** · See which devices would lose their known path without taking anything offline. |
+| Can Home Assistant notify me? | **Automations** · Trigger on a new finding or track individual signal readings in Home Assistant history. |
+
+## Try the demo
+
+**No hardware or Home Assistant required.** [Download the repository](https://github.com/kralonur/thread-mesh/archive/refs/heads/main.zip), unzip it and open `docs/demo.html` in your browser. The [demo](docs/demo.html) runs the actual dashboard card with fictional devices.
+
+1. Select **Rewind** to find the patio door’s previous parent.
+2. Choose **Back to live → Kitchen plug ↔ Patio door** to inspect that 22 dB gap.
+3. Open **Routes → Desk lamp** to compare two possible paths to the border router.
+
+![Route walkthrough: inspecting a weak link and comparing the desk lamp’s estimated routes](docs/routes.gif)
+
+For a different network, append `#matter` (no OTBR) or `#large` (64 devices) to the file URL and reload.
+
+<details>
+<summary><strong>See the mobile dashboard in dark mode</strong></summary>
+
+<p align="center"><img src="docs/mobile.png" width="320" alt="Dark mode on a phone, showing eight Thread devices and the weak patio door link"></p>
+
+</details>
 
 ## Which setup do I need?
 
-Use Home Assistant 2026.11 or later and **at least one** of these sources:
+**Home Assistant 2026.11+** and at least one source below. You don’t need your own OpenThread Border Router (OTBR) if your Matter-over-Thread devices report neighbor tables to Home Assistant.
 
 | Your setup | Choose | What you can see |
 | --- | --- | --- |
@@ -20,7 +58,8 @@ Use Home Assistant 2026.11 or later and **at least one** of these sources:
 
 The [built-in Matter Server map](https://www.home-assistant.io/blog/2026/06/23/the-matter-upgrade-youve-been-waiting-for/) also uses commissioned devices. Thread Mesh adds directional signal history, Rewind, alerts and optional OTBR data. A dash means a measurement wasn't reported, not a weak signal. **Routes to the border router and the router outage preview require an identified border router.** A Thread leader isn't necessarily a border router.
 
-**Beta coverage:** Combined scans have been verified on a physical OTBR network with IKEA devices. The 64-device network and Matter-only setup have been tested with simulated sources, not with commercial hubs. See the [hardware compatibility matrix](docs/compatibility.md) for results and gaps.
+> [!NOTE]
+> **Beta coverage:** Combined scans have been verified on a physical OTBR network with IKEA devices. The 64-device network and Matter-only setup have been tested with simulated sources, not with commercial hubs. See the [hardware compatibility matrix](docs/compatibility.md) for results and gaps.
 
 ## Install
 
@@ -38,7 +77,12 @@ type: custom:thread-mesh-diagnostics-card
 
 The card finds a network sensor automatically. For multiple networks, add the integration once per network and set `entity` on each card to its **Thread devices** sensor. Set `title` to change the heading. Thread Mesh separates networks by extended PAN ID, not name or router ID. Existing OTBR entries keep their sensor IDs.
 
-**Upgrading from 0.5 or earlier?** Change `custom:thread-mesh-card` to `custom:thread-mesh-diagnostics-card` in existing dashboards. The old tag belongs to [another card](https://github.com/IvanAlekseev/thread-mesh-card). Your integration and sensor IDs are unchanged.
+<details>
+<summary><strong>Upgrading from 0.5 or earlier?</strong></summary>
+
+Change `custom:thread-mesh-card` to `custom:thread-mesh-diagnostics-card` in existing dashboards. The old tag belongs to [another card](https://github.com/IvanAlekseev/thread-mesh-card). Your integration and sensor IDs are unchanged.
+
+</details>
 
 ## Troubleshoot a device
 
@@ -84,8 +128,6 @@ actions:
 
 ### Compare routes
 
-![Selecting a weak link and comparing two estimated routes to and from the border router](docs/routes.gif)
-
 Select **Routes**, a device, then **To border router** or **From border router**. Arrows show direction. The cost covers only the router-to-router portion; children use their parent. Select another path to compare it without changing the network.
 
 - **Reported next hop** comes from the router's [Enhanced Route table](https://github.com/openthread/openthread/blob/main/include/openthread/netdiag.h). When a direct link exists, the reported relay is an **alternate**. Its onward cost excludes the first hop. **Matter relay** is a separate hint.
@@ -101,7 +143,7 @@ Select **Routes**, a device, then **To border router** or **From border router**
 
 New installations poll every **10 minutes**. Live Matter reads can affect battery life. Increase the interval or disable **Also read Matter neighbor tables** for OTBR-only scans. Use **Refresh** for a one-off check. A scan has a 100-second diagnostic budget, plus request and cleanup time. When using OTBR, routers with incomplete replies get one individual retry without optional vendor fields. The integration queues diagnostic tasks and attempts to delete its own results and tasks afterward.
 
-## If the map looks incomplete
+## Troubleshooting
 
 - **Matter network missing:** discovery uses the cached Thread interface address and extended PAN ID from Home Assistant's loaded Matter integrations. Devices without these values are excluded rather than assigned by name. Verify that the device is paired with Home Assistant, online and using Thread. Check that the Matter integration has finished loading, then reopen setup.
 - **Partial Matter scan:** one or more selected devices didn't return a neighbor table. Sleeping, offline or unsupported devices may limit coverage. Thread Mesh doesn't save partial maps for change detection. When a configured OTBR is unreachable or reports another network, matching Matter readings can still be shown as a partial view.
@@ -109,5 +151,13 @@ New installations poll every **10 minutes**. Live Matter reads can affect batter
 - **OTBR scan failed:** compare `/node` and `/api/node` from the Home Assistant network. Some builds cache a pre-attachment address in `/api/node`. Thread Mesh prefers the live `/node` address and falls back to `/api/node` when needed. If a reverse proxy is in use, allow Home Assistant to reach both paths.
 - **Partial OTBR scan:** the border router's route table sets the expected count, including itself. A complete scan requires each expected router to return a route table and at least one extended table (`children` or `routerNeighbors`). This doesn't guarantee every child or measurement is visible. Check the OTBR build and retry before moving devices.
 - **No reported next hop:** the integration probes Enhanced Route separately. Reload the integration to retry the probe after a firmware upgrade or transient failure.
-- **Share a result or report a bug:** in the card's live overview, scroll to **Compatibility report → Copy report**. It includes software versions and scan counts, not names or addresses. Review the text and use the [hardware report](https://github.com/kralonur/thread-mesh/issues/new?template=compatibility.yml) or [bug report](https://github.com/kralonur/thread-mesh/issues/new?template=bug.yml). Copying does not send anything.
-- **Need more detail?** Use **Settings → Devices & services → Thread Mesh → ⋮ → Download diagnostics**. Thread Mesh exports options and aggregate counts. Check the full file for Home Assistant metadata before sharing. Redact screenshots and event data. Never post Thread credentials or a raw operational dataset.
+
+## Help test Thread Mesh
+
+Using a commercial hub, a different OTBR build or a larger network? **Partial scans and failed setups are useful too.** Check the [hardware matrix](docs/compatibility.md) to see which setups still need testing.
+
+In the live overview, choose **Compatibility report → Copy report**. It copies software versions and scan counts, not names or addresses. Nothing is sent automatically. Review the text before sharing.
+
+[**Share a hardware result →**](https://github.com/kralonur/thread-mesh/issues/new?template=compatibility.yml) · [Report a bug](https://github.com/kralonur/thread-mesh/issues/new?template=bug.yml)
+
+**Need more detail?** Use **Settings → Devices & services → Thread Mesh → ⋮ → Download diagnostics**. Thread Mesh exports options and aggregate counts. Check the full file for Home Assistant metadata before sharing. Redact screenshots and event data. Never post Thread credentials or a raw operational dataset.
