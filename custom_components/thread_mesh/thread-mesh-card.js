@@ -31,11 +31,120 @@ function issueText(link) {
   if (link.signal != null && link.signal < -80) reasons.push(`${fmt(link.signal)} dBm`);
   if (link.quality != null && link.quality < 2) reasons.push(`LQ ${link.quality}`);
   if (link.errors >= 20) reasons.push(`${pct(link.errors)} errors`);
+  if (link.gap >= 15) reasons.push(`${link.gap} dB imbalance`);
   return reasons.join(" · ");
 }
 
+function scanSummary(scan, links) {
+  if (!scan) return "";
+  const oneSided = links.filter((l) => (l.a_rssi == null) !== (l.b_rssi == null)).length;
+  const parts = [];
+  const matter = scan.source === "matter";
+  if (!matter && !scan.otbr_unavailable) {
+    parts.push(scan.expected == null ? "Router count unknown" : `${scan.responded ?? "?"}/${scan.expected} routers responded`);
+    if (scan.extended != null) parts.push(`${scan.extended} with extended data`);
+  }
+  if (matter || scan.source === "combined") {
+    const expected = matter ? scan.expected : scan.matter_expected;
+    const received = matter ? scan.responded : scan.matter_responded;
+    parts.push(expected == null ? "Matter coverage unknown" : expected === 0 ? "No Matter neighbor tables requested"
+      : `${received ?? "?"}/${expected} Matter devices returned neighbor tables`);
+  }
+  if (oneSided) parts.push(`${oneSided} one-sided RSSI ${oneSided === 1 ? "link" : "links"}`);
+  if (scan.status !== "ok" && scan.last_success) {
+    parts.push(`Last successful scan: ${new Date(scan.last_success * 1000).toLocaleString()}`);
+  }
+  return parts.join(" · ");
+}
+
+// Construct a new report from an allowlist. Raw state includes device IDs,
+// network names and a timestamped change log, even when no device is selected.
+function compatibilityReport({ integration_version, scan, nodes, links }, core) {
+  const version = (v) => /^\d+\.\d+\.\d+(?:[ab]\d+)?$/.test(v) ? v : "?";
+  const count = (n) => Number.isSafeInteger(n) && n >= 0 ? n : "?";
+  const status = ["ok", "partial", "failed"].includes(scan.status) ? scan.status : "unknown";
+  const directions = links.reduce((sum, l) => sum + Number.isFinite(l.a_rssi) + Number.isFinite(l.b_rssi), 0);
+  const lines = [
+    `Thread Mesh ${version(integration_version)} · Home Assistant ${version(core)}`,
+    `Scan: ${status}`,
+    `Devices: ${nodes.length} · Links: ${links.length} · RSSI directions: ${directions}`,
+  ];
+  if (scan.source === "otbr" || scan.source === "combined") {
+    lines.push(scan.otbr_unavailable ? "OTBR unavailable"
+      : `OTBR: ${count(scan.responded)}/${count(scan.expected)} routers · ${count(scan.extended)} extended`);
+  }
+  if (scan.source === "matter" || scan.source === "combined") {
+    const combined = scan.source === "combined";
+    const received = combined ? scan.matter_responded : scan.responded;
+    const expected = combined ? scan.matter_expected : scan.expected;
+    const matter = [`Matter: ${count(received)}/${count(expected)} tables`];
+    for (const reason of ["offline", "timeout", "unsupported", "skipped", "error"]) {
+      const failed = nodes.filter((n) => n.matter === reason).length;
+      if (failed) matter.push(`${reason}: ${failed}`);
+    }
+    lines.push(matter.join(" · "));
+  }
+  return lines.join("\n");
+}
+
+function scanBanner(scan, links) {
+  if (!scan || (!scan.source && scan.status === "ok")) return "";
+  const source = scan.source === "matter" ? "Matter" : scan.source === "combined" ? "OTBR + Matter" : "OTBR";
+  const title = scan.status === "failed" ? `${source} scan failed` : scan.status === "ok" && !scan.otbr_unavailable
+    ? `${source} scan` : `Partial ${source} scan`;
+  const limited = scan.source === "matter" || scan.otbr_unavailable;
+  return `<b>${title}</b>${esc(scanSummary(scan, links))}` + (limited ? `<div>${scan.otbr_unavailable ? "OTBR unavailable for this network. " : ""}Only Matter devices and reported neighbors are visible. Other devices and links may be missing. Border routes and outage simulation are unavailable.</div>` : "");
+}
+
+function compareScans(before, after) {
+  const changes = [];
+  for (const [id, node] of before.devices) {
+    const current = after.devices.get(id);
+    if (!current) changes.push(`${node.name}: no longer seen`);
+    else if (node.parent && current.parent && node.parent !== current.parent) {
+      changes.push(`${node.name}: ${before.devices.get(node.parent)?.name} → ${after.devices.get(current.parent)?.name}`);
+    }
+  }
+  for (const [id, node] of after.devices) {
+    if (!before.devices.has(id)) changes.push(`${node.name}: newly seen`);
+  }
+  const remaining = new Map(after.edges.map((l) => [l.key, l]));
+  for (const link of before.edges) {
+    const current = remaining.get(link.key);
+    if (!current) {
+      changes.push(`${link.name}: link no longer reported`);
+      continue;
+    }
+    remaining.delete(link.key);
+    for (const side of ["a", "b"]) {
+      const receiver = link[side];
+      const old = link[`${side}_rssi`], value = current[current.a === receiver ? "a_rssi" : "b_rssi"];
+      if (old == null || value == null || Math.abs(old - value) < 10) continue;
+      const from = after.devices.get(peerOf(link, receiver)).name;
+      changes.push(`${after.devices.get(receiver).name} hearing ${from}: ${fmt(old)} → ${fmt(value)} dBm`);
+    }
+  }
+  for (const link of remaining.values()) changes.push(`${link.name}: newly reported link`);
+  return changes;
+}
+
+function findingText(f) {
+  if (f.kind === "signal_drop") {
+    return `Hearing ${f.peer_name}: ${fmt(f.before)} → ${fmt(f.after)} dBm since ${new Date(f.since * 1000).toLocaleString()}. Check for new obstacles and compare the reverse signal.`;
+  }
+  if (f.kind === "parent_switches") {
+    return `${f.count} parent changes in 24 h. Check whether the previous routers stayed powered and compare their links.`;
+  }
+  return `Disappeared from successful scans ${f.count} times in 24 h. Check power and compare with Matter availability before assuming a disconnect.`;
+}
+
 function network(state, hass) {
-  const { nodes, links, border_router: br } = state.attributes;
+  const { nodes, links, border_router: br, scan } = state.attributes;
+  const entry = hass.entities?.[state.entity_id]?.config_entry_id;
+  // Older registries can omit config entry IDs. Don't guess which history
+  // belongs to this network when multiple mesh sensors are present.
+  const ambiguous = !entry && Object.values(hass.states ?? {}).some((s) =>
+    s.entity_id !== state.entity_id && s.attributes && "border_router" in s.attributes && Array.isArray(s.attributes.nodes));
   const devices = new Map();
   const signals = new Map();
   const directions = new Map();
@@ -46,6 +155,7 @@ function network(state, hass) {
     if (!e.device_id) continue;
     const attrs = hass.states[e.entity_id]?.attributes;
     if (e.platform === "thread_mesh") {
+      if (ambiguous || (entry && e.config_entry_id !== entry)) continue;
       if (attrs?.extended_address) signals.set(attrs.extended_address, e);
       if (attrs?.peer_extended_address) directions.set(`${e.device_id}:${attrs.peer_extended_address}`, e.entity_id);
     } else if (e.platform === "matter") {
@@ -56,14 +166,15 @@ function network(state, hass) {
     }
   }
   function add(n) {
-    const border = n.border_router || n.id === br;
+    const border = br !== null && scan?.source !== "matter" && !scan?.otbr_unavailable
+      && (n.id === br || (br === undefined && !!n.border_router));
     const router = border || n.router_id != null || ["router", "leader"].includes(n.role);
     const sensor = signals.get(n.id);
     const deviceId = n.device_id || (border ? hass.entities?.[state.entity_id]?.device_id : sensor?.device_id);
     const device = hass.devices?.[deviceId];
     const area = hass.areas?.[device?.area_id]?.name;
     const issue = n.matter === "offline" ? "Offline in Matter" : n.role === "detached" ? "Detached"
-      : (router || n.matter) && n.otbr !== "ok" && n.matter !== "ok" ? "No diagnostic response" : "";
+      : (n.otbr || n.matter || (!scan?.source && br != null && router)) && n.otbr !== "ok" && n.matter !== "ok" ? "No diagnostic response" : "";
     devices.set(n.id, {
       ...n, deviceId, border, router, area, issue, links: [], sensor: sensor?.entity_id,
       name: (!border && device?.name_by_user) || n.name || `Thread ${n.id.slice(-4)}`,
@@ -77,6 +188,7 @@ function network(state, hass) {
       ...raw, key: [raw.a, raw.b].sort().join(":"), signal: min(raw.a_rssi, raw.b_rssi),
       quality: min(raw.a_lq, raw.b_lq), errors: raw.a_err == null && raw.b_err == null ? null : Math.max(raw.a_err ?? 0, raw.b_err ?? 0),
     };
+    l.gap = raw.a_rssi != null && raw.b_rssi != null ? Math.abs(raw.a_rssi - raw.b_rssi) : null;
     l.issue = issueText(l);
     l.severe = level(l.signal) === "poor" || l.quality === 0 || l.errors >= 20;
     for (const end of ["a", "b"]) {
@@ -93,6 +205,31 @@ function network(state, hass) {
     n.signal = n.links.find((l) => n.parent ? peerOf(l, n.id) === n.parent : !l.child)?.signal ?? null;
   }
   return { devices, edges };
+}
+
+// Simulate connectivity, not forwarding: routes can change after a router leaves.
+function removalImpact(devices, router) {
+  const nodes = [...devices.values()];
+  const border = nodes.find((n) => n.border);
+  if (!border || router === border) return null;
+  function reachable(excluded) {
+    const seen = new Set([border]);
+    for (const node of seen) {
+      for (const link of node.links) {
+        if (link.child || !(link.a_lq > 0 && link.b_lq > 0)) continue;
+        const peer = devices.get(peerOf(link, node.id));
+        if (peer?.router && peer !== excluded) seen.add(peer);
+      }
+    }
+    return seen;
+  }
+  const before = reachable();
+  const after = reachable(router);
+  return {
+    children: nodes.filter((n) => n.parent === router.id),
+    lost: nodes.filter((n) => n !== router && before.has(n) && !after.has(n)),
+    remaining: nodes.filter((n) => n !== border && after.has(n)),
+  };
 }
 
 // Build paths backwards from the destination. A router's two-way LQ can
@@ -121,40 +258,94 @@ function routeOptions(devices, device, reverse) {
       const cost = [0, 4, 2, 1][lq];
       if (!cost) continue;
       const entry = report(from);
+      const direct = next === end;
+      const relay = entry?.next_hop != null && entry.next_hop === next.router_id;
+      // TLV 37 reports a tracked relay, not necessarily the preferred hop.
+      // A direct link still competes with it on cost. Never infer a different
+      // relay when the router has told us which one it tracks.
+      const matches = entry?.direct == null || (direct ? entry.direct
+        : relay && (entry.next_cost == null || entry.next_cost === path.total));
       const option = { nodes: [from, ...path.nodes], first: next, costs: [cost, ...path.costs], total: cost + path.total,
-        direct: next === end, hint: entry?.via != null && entry.via === next.router_id };
+        direct, relay, matches, hint: entry?.via != null && entry.via === next.router_id };
       if (from === start) options.push(option);
-      else if ((entry?.cost == null || entry.cost === option.total)
+      else if (matches && (entry?.cost == null || entry.cost === option.total)
         && (!queue.has(from) || compare(option, queue.get(from)) < 0)) queue.set(from, option);
     }
   }
   options.sort(compare);
-  const reported = start === end ? null : report(start)?.cost;
-  // Don't draw a preferred path if the reported cost contradicts our snapshot.
-  const best = reported == null || reported === options[0]?.total ? options[0] : null;
+  const entry = start === end ? null : report(start);
+  const reported = entry?.cost;
+  const candidate = options.find((p) => p.matches !== false);
+  // Don't draw a preferred path if the advertised cost contradicts our snapshot.
+  const best = reported == null || reported === candidate?.total ? candidate : null;
+  const hop = entry?.next_hop;
+  const relayName = hop == null ? null : [...devices.values()].find((n) => n.router_id === hop)?.name ?? `Router ${hop}`;
   if (device !== router) {
     for (const path of options) {
       if (reverse) { path.nodes.push(device); path.costs.push(null); }
       else { path.nodes.unshift(device); path.costs.unshift(null); }
     }
   }
-  return { options, best, reported };
+  return { options, best, reported, relayName, hasDirect: entry?.direct, onward: entry?.next_cost };
+}
+
+const DETAIL_LIMIT = 12;
+
+// Give busy parents more of the circumference, not a bigger canvas for
+// every child in the busiest sector. Unattached devices stay off the rings.
+function overviewLayout(nodes, groups, width, height, zoom) {
+  const pos = new Map();
+  const total = groups.reduce((sum, g) => sum + g.slots, 0);
+  const radius = total ? Math.max(100, total * 42 / (2 * Math.PI)) * zoom : 0;
+  const diameter = total ? 2 * radius + 52 : 0;
+  width = Math.max(width, diameter);
+  function place(n, slot, distance) {
+    const angle = slot * 2 * Math.PI / total;
+    pos.set(n.id, { x: width / 2 + Math.sin(angle) * distance, y: diameter / 2 - Math.cos(angle) * distance });
+  }
+  let slot = 0;
+  for (const { router, kids, slots } of groups) {
+    place(router, slot, groups.length === 1 ? 0 : radius * 0.6);
+    kids.forEach((n, i) => place(n, slot + i - (kids.length - 1) / 2, radius));
+    slot += slots;
+  }
+  const loose = nodes.filter((n) => !pos.has(n.id)).sort(byName);
+  const step = 46 * zoom;
+  const columns = Math.max(1, Math.floor(width / step));
+  loose.forEach((n, i) => pos.set(n.id, { x: (i % columns + 0.5) * width / columns,
+    y: diameter + (Math.floor(i / columns) + 0.5) * step }));
+  const used = diameter + Math.ceil(loose.length / columns) * step;
+  if (used < height) for (const p of pos.values()) p.y += (height - used) / 2;
+  return { pos, nodeWidth: 34, overview: true, small: false, width, height: Math.max(height, used) };
 }
 
 // A stable router ring, with children outside their parent's sector. Keep the
 // labels in CSS pixels; grow the scrollable canvas rather than shrinking text.
-function layout(devices, width, height, zoom) {
-  const small = width < 720;
+function layout(devices, width, height, zoom, focus, path) {
   const nodes = [...devices.values()];
-  const routers = nodes.filter((n) => n.router).sort((a, b) => Number(b.border) - Number(a.border)
+  const small = width < 720 || (!!focus && nodes.length > 6);
+  if (path) {
+    // Preserve hop order and leave room for the cost arrows between cards.
+    const step = Math.max(100, (height - 100) / (path.nodes.length - 1)) * zoom;
+    const pos = new Map(path.nodes.map((n, i) => [n.id, { x: width / 2, y: 50 + i * step }]));
+    return { pos, nodeWidth: Math.min(206, width - 32), small, width, height: 100 + step * (pos.size - 1) };
+  }
+  // In a focused view, position every neighbor around the device being
+  // inspected, regardless of whether that neighbor is itself a router.
+  const star = focus?.id && nodes.length > 2;
+  const routers = star ? [focus] : nodes.filter((n) => n.router).sort((a, b) => Number(b.border) - Number(a.border)
     || (a.router_id ?? 99) - (b.router_id ?? 99) || a.id.localeCompare(b.id));
+  const groups = routers.map((router) => {
+    const kids = nodes.filter((n) => star ? n !== router : !n.router && n.parent === router.id).sort(byName);
+    return { router, kids, slots: Math.max(2, kids.length) };
+  });
+  if (nodes.length > DETAIL_LIMIT) return overviewLayout(nodes, groups, width, height, zoom);
   const pos = new Map();
   const polar = (id, angle, r) => pos.set(id, { x: Math.sin(angle) * r, y: -Math.cos(angle) * r });
   const circle = 2 * Math.PI;
-  routers.forEach((router, i) => {
+  groups.forEach(({ router, kids }, i) => {
     const angle = circle * i / routers.length;
     polar(router.id, angle, routers.length === 1 ? 0 : 1);
-    const kids = nodes.filter((n) => !n.router && n.parent === router.id).sort(byName);
     kids.forEach((n, j) => {
       if (routers.length === 1) polar(n.id, circle * j / kids.length + Math.PI / 2, 1);
       else if (i === 0 && kids.length === 2 && routers.length <= 4) {
@@ -169,7 +360,7 @@ function layout(devices, width, height, zoom) {
   const bottom = Math.max(0, ...[...pos.values()].map((p) => p.y)) + 1;
   loose.forEach((n, i) => pos.set(n.id, { x: i % 4, y: bottom + Math.floor(i / 4) }));
   const points = [...pos.values()];
-  const padX = small ? Math.min(74, width * 0.177) : Math.min(119, width * 0.155);
+  const padX = small ? Math.min(star ? 59 : 74, width * 0.16) : Math.min(119, width * 0.155);
   const padY = small ? 48 : 42;
   const nodeWidth = Math.round(padX * 2 - (small ? 14 : 32));
   function fit(axis, room, pad) {
@@ -232,6 +423,9 @@ class ThreadMeshCard extends HTMLElement {
         }
       });
     }
+    this.shadowRoot.addEventListener("change", (event) => {
+      if (event.target.name === "snapshot") this._rewind(Number(event.target.value));
+    });
     this.shadowRoot.addEventListener("input", (event) => {
       const field = event.target.name;
       if (!["query", "filter", "sort"].includes(field)) return;
@@ -253,6 +447,13 @@ class ThreadMeshCard extends HTMLElement {
   setConfig(config) {
     this._config = config ?? {};
     this._state = null;
+    this._resetNetwork();
+    if (this._hass) this.hass = this._hass;
+  }
+
+  _resetNetwork() {
+    this._snapshot = this._loading = this._pending = this._origin = null;
+    this._devices = this._links = this._border = null;
     this._selection = this._previous = null;
     this._metric = "signal";
     this._reverse = false;
@@ -260,8 +461,8 @@ class ThreadMeshCard extends HTMLElement {
     this._zoom = 1;
     this._tab = "links";
     this._options = { filter: "all", query: "", sort: "weak" };
-    if (this._el(".viewport")) this._controls();
-    if (this._hass) this.hass = this._hass;
+    this._resize.disconnect();
+    this.shadowRoot.innerHTML = "";
   }
 
   set hass(hass) {
@@ -270,26 +471,42 @@ class ThreadMeshCard extends HTMLElement {
     if (!this._config) return;
     const state = this._config.entity ? hass.states[this._config.entity]
       : hass.states[this._state?.entity_id] ?? Object.values(hass.states).find((s) =>
-        s.entity_id.startsWith("sensor.") && Array.isArray(s.attributes.nodes) && Array.isArray(s.attributes.links));
+        s.entity_id.startsWith("sensor.") && "border_router" in s.attributes && Array.isArray(s.attributes.nodes) && Array.isArray(s.attributes.links));
     if (this._state === state && this.shadowRoot.childElementCount && old?.devices === hass.devices
       && old?.areas === hass.areas && old?.entities === hass.entities && old?.themes?.darkMode === hass.themes?.darkMode) return;
+    if (this._state && state?.entity_id !== this._state.entity_id) this._resetNetwork();
     this._state = state;
     this.toggleAttribute("dark", !!hass.themes?.darkMode);
     const attrs = state?.attributes;
-    if (!Array.isArray(attrs?.nodes) || !Array.isArray(attrs.links) || ["unavailable", "unknown"].includes(state.state)) {
+    if (!Array.isArray(attrs?.nodes) || !Array.isArray(attrs.links) || state.state === "unavailable"
+      || (state.state === "unknown" && attrs.scan?.status !== "failed")) {
+      this._loading = this._snapshot = this._devices = this._links = this._border = null;
       this._resize.disconnect();
       this.shadowRoot.innerHTML = `${STYLE}<ha-card><div class="empty">${icon("access-point-off")}<b>Thread mesh unavailable</b>
-        ${state ? "Waiting for network diagnostics from the border router." : "Check the Thread Mesh integration and network sensor."}</div></ha-card>`;
+        ${state ? "Waiting for Thread network diagnostics." : "Check the Thread Mesh integration and network sensor."}</div></ha-card>`;
       return;
     }
-    const graph = network(state, hass);
+    if (this._snapshot && !attrs.snapshots?.includes(this._snapshot.updated)) this._snapshot = null;
+    this._render();
+  }
+
+  _render() {
+    const state = this._snapshot ? { entity_id: this._state.entity_id, attributes: this._snapshot } : this._state;
+    const graph = network(state, this._hass);
     this._devices = graph.devices;
     this._links = graph.edges;
+    this._border = [...this._devices.values()].find((n) => n.border);
+    if (!this._border && this._metric === "routes") {
+      this._metric = "signal";
+      this._compare = null;
+      this._reverse = false;
+    }
     if (!this._selected() || (this._metric === "routes" && this._selected().border)) {
       this._selection = this._previous = this._compare = null;
       this._reverse = false;
     }
     if (!this._el(".viewport")) this._shell();
+    this._el('.tools [data-metric="routes"]').hidden = !this._border;
     this._header();
     this._map();
     this._detail();
@@ -298,7 +515,7 @@ class ThreadMeshCard extends HTMLElement {
 
   _shell() {
     this.shadowRoot.innerHTML = `${STYLE}<ha-card><div class="wrap">
-      <header></header><div class="notice" role="status"></div>
+      <header></header><div class="timeline"></div><div class="scan" role="status"></div><div class="notice" role="status"></div>
       <main>
         <section class="map" aria-label="Mesh topology">
           <div class="tools"><div class="segments">${Object.entries(METRICS).map(([key, m]) =>
@@ -339,14 +556,27 @@ class ThreadMeshCard extends HTMLElement {
   }
 
   _header() {
-    const { network, updated } = this._state.attributes;
+    const { network, updated, scan, snapshots = [] } = this._state.attributes;
+    const timeline = this._el(".timeline");
+    timeline.innerHTML = this._snapshot ? `<b>Saved scan</b>
+      <select name="snapshot" aria-label="Saved scan" ${this._loading ? "disabled" : ""}>
+        ${snapshots.map((t) => `<option value="${esc(t)}" ${t === this._snapshot.updated ? "selected" : ""}>${esc(new Date(t * 1000).toLocaleString())}</option>`).join("")}
+      </select><button class="history" data-live>Back to live</button>` : "";
+    const incomplete = scan && (scan.status !== "ok" || scan.otbr_unavailable);
+    const status = this._el(".scan");
+    status.classList.toggle("failed", scan?.status === "failed");
+    status.classList.toggle("ok", !!scan && !incomplete);
+    const banner = scanBanner(scan, this._state.attributes.links);
+    status.innerHTML = this._snapshot && banner ? `Live: ${banner}` : banner;
     const time = updated ? new Date(updated * 1000) : new Date(this._state.last_updated);
     this._el("header").innerHTML = `<div class="brand">${icon("graph-outline")}</div>
       <div class="title"><h1>${esc(this._config.title ?? "Thread mesh")}</h1>
-        <div class="network"><i></i>${esc(network || this._state.entity_id)}</div></div>
-      <span class="updated"><span>Updated </span><ha-relative-time></ha-relative-time></span>
-      <button class="outline refresh" data-refresh aria-label="Refresh network" ${this._pending ? "disabled" : ""}>
-        ${icon("refresh")}<span>${this._pending ? "Refreshing…" : "Refresh"}</span></button>`;
+        <div class="network"><i class="${incomplete ? scan.status === "failed" ? "poor" : "weak" : "strong"}"></i>${esc(network || this._state.entity_id)}</div></div>
+      <span class="updated"><span>${this._snapshot ? "Live scan " : "Updated "}</span><ha-relative-time></ha-relative-time></span>
+      ${snapshots.length && !this._snapshot ? `<button class="outline refresh" data-rewind aria-label="Rewind to saved scan" ${this._loading ? "disabled" : ""}>
+        ${icon("history")}<span>${this._loading ? "Loading…" : "Rewind"}</span></button>` : ""}
+      ${this._snapshot ? "" : `<button class="outline refresh" data-refresh aria-label="Refresh network" ${this._pending ? "disabled" : ""}>
+        ${icon("refresh")}<span>${this._pending ? "Refreshing…" : "Refresh"}</span></button>`}`;
     const relative = this._el("ha-relative-time");
     relative.hass = this._hass;
     relative.datetime = time;
@@ -387,36 +617,44 @@ class ThreadMeshCard extends HTMLElement {
       scene.innerHTML = `<div class="empty">No devices reported in this poll.</div>`;
       return;
     }
-    const graph = layout(this._devices, viewport.clientWidth, viewport.clientHeight, this._zoom);
-    const { pos, width, height, small, nodeWidth } = graph;
     const selected = this._selected();
     const step = (l) => path?.nodes.findIndex((n, i, nodes) =>
       (l.a === n.id || l.b === n.id) && peerOf(l, n.id) === nodes[i + 1]?.id) ?? -1;
     const focused = (l) => routing ? step(l) >= 0 : !selected || selected === l || selected.links?.includes(l);
     const active = (n) => !selected || selected === n || n.links.some(focused) || (routing && n.border);
-    const lanes = this._links.map((l) => ({ l, p: pos.get(l.a), q: pos.get(l.b) })).sort((a, b) => a.l.key.localeCompare(b.l.key));
+    // Only the drawing is scoped. Routing, alerts and the table always use the full graph.
+    const local = this._devices.size > DETAIL_LIMIT ? selected : null;
+    const visible = local && path ? path.nodes : [...this._devices.values()].filter((n) => !local || active(n));
+    if (local) this._el(".legend").insertAdjacentHTML("afterbegin", '<button class="history" data-close>Show full map</button>');
+    else if (visible.length > DETAIL_LIMIT && !routing) this._el(".legend").insertAdjacentHTML("afterbegin", "<span>Select a device to see its links</span>");
+    const graph = layout(visible, viewport.clientWidth, viewport.clientHeight, this._zoom, local, local && path);
+    const { pos, width, height, small, nodeWidth, overview } = graph;
+    const lanes = this._links.filter((l) => !local || focused(l))
+      .map((l) => ({ l, p: pos.get(l.a), q: pos.get(l.b) })).sort((a, b) => a.l.key.localeCompare(b.l.key));
     const value = (l) => metric === "errors" ? pct(l.errors) : fmt(l[metric]);
     const title = (l) => esc(`${l.name}: ${value(l)} ${metric === "errors" ? "frame errors" : m.unit}`);
     scene.style.width = `${width}px`;
     scene.style.height = `${height}px`;
     scene.classList.toggle("compact", small);
+    scene.classList.toggle("overview", !!overview);
     scene.style.setProperty("--node-w", `${nodeWidth}px`);
     const edges = lanes.map(({ l, p, q }) => routing
       ? `<g class="edge route-color${l.child ? " child" : ""}${focused(l) ? " selected" : " dim"}"><path d="M${p.x},${p.y} L${q.x},${q.y}"/></g>`
       : `<g class="edge ${level(l[metric], metric)}${l.child ? " child" : ""}${focused(l) ? "" : " dim"}${selected === l ? " selected" : ""}" data-pick="${esc(l.key)}">
       <title>${title(l)}</title><path d="M${p.x},${p.y} L${q.x},${q.y}"/><path class="hit" d="M${p.x},${p.y} L${q.x},${q.y}"/></g>`).join("");
-    const labels = edgeLabels(routing ? lanes.filter(({ l }) => focused(l)) : lanes, graph).map(({ l, x, y }) => {
+    const labeled = routing ? lanes.filter(({ l }) => focused(l)) : overview ? [] : lanes;
+    const labels = edgeLabels(labeled, graph).map(({ l, x, y }) => {
       if (routing) {
         const i = step(l), a = pos.get(path.nodes[i].id), b = pos.get(path.nodes[i + 1].id);
         return `<span class="badge route-color" style="left:${x}px;top:${y}px"><b style="transform:rotate(${Math.atan2(b.y - a.y, b.x - a.x)}rad)">➜</b>${path.costs[i] ?? ""}</span>`;
       }
       return `<button class="badge ${level(l[metric], metric)}${focused(l) ? "" : " dim"}" style="left:${x}px;top:${y}px" data-pick="${esc(l.key)}" aria-label="${title(l)}" title="${title(l)}">${value(l)}</button>`;
     }).join("");
-    const nodes = [...this._devices.values()].map((n) => {
+    const nodes = visible.map((n) => {
       const p = pos.get(n.id);
       const sub = `${n.border ? ROLE[n.role] || n.kind : n.kind}${n.router_id != null ? ` · ID ${n.router_id}` : ""}`;
-      return `<button class="node ${n.border ? "border" : ""}${active(n) ? "" : " dim"}${selected === n ? " selected" : ""}"
-        style="left:${p.x}px;top:${p.y}px" data-pick="${esc(n.id)}" title="${esc(`${n.name} · ${sub}`)}">
+      return `<button class="node ${n.border ? "border" : ""}${n.router ? " router" : ""}${active(n) ? "" : " dim"}${selected === n ? " selected" : ""}"
+        style="left:${p.x}px;top:${p.y}px" data-pick="${esc(n.id)}" aria-label="${esc(n.name)}" title="${esc(`${n.name} · ${sub}`)}">
         <span class="glyph">${icon(n.icon)}</span><span class="caption"><b>${esc(n.name)}</b><small>${esc(sub)}</small></span>
         ${n.issue ? `<span class="warning">${icon("alert-circle")}</span>` : ""}</button>`;
     }).join("");
@@ -424,7 +662,7 @@ class ThreadMeshCard extends HTMLElement {
     const pannable = width > viewport.clientWidth + 1 || height > viewport.clientHeight + 1;
     viewport.classList.toggle("pannable", pannable);
     if (pannable && center) {
-      const anchor = selected?.id || this._state.attributes.border_router;
+      const anchor = selected?.id || this._border?.id;
       const point = selected?.key ? { x: (pos.get(selected.a).x + pos.get(selected.b).x) / 2,
         y: (pos.get(selected.a).y + pos.get(selected.b).y) / 2 } : pos.get(anchor) || pos.values().next().value;
       viewport.scrollTo(point.x - viewport.clientWidth / 2, point.y - viewport.clientHeight / 2);
@@ -437,18 +675,46 @@ class ThreadMeshCard extends HTMLElement {
     const counts = LEVELS.map((name) => this._links.filter((l) => level(l.signal) === name).length);
     const issues = [...nodes.filter((n) => n.issue), ...this._links.filter((l) => l.issue)
       .sort((a, b) => Number(b.severe) - Number(a.severe) || weakest(a, b))];
-    return `<div class="summary"><h2>Network overview</h2>
+    const changes = this._snapshot ? [] : this._state.attributes.scan?.changes ?? [];
+    const findings = this._snapshot ? [] : this._state.attributes.findings ?? [];
+    return `<div class="summary"><h2>${this._border ? "Network overview" : "Visible devices and links"}</h2>
       <div class="stats">${[[routers, "Routers"], [nodes.length - routers, "End devices"], [this._links.length, "Links"]]
         .map(([count, name]) => `<div><strong>${count}</strong><small>${name}</small></div>`).join("")}</div>
+      ${!this._snapshot && !this._state.attributes.scan?.source && this._state.attributes.scan?.status === "ok" ? `<small>${esc(scanSummary(this._state.attributes.scan, this._links))}</small>` : ""}
       <h3>Signal strength</h3>
       <div class="distribution">${counts.map((count, i) => count ? `<i class="${LEVELS[i]}" style="flex:${count}"></i>` : "").join("")}</div>
       <div class="breakdown">${counts.map((count, i) => count || i !== 4 ? `<span><i class="${LEVELS[i]}"></i>${i === 4 ? "No RSSI" : LEVELS[i]} <b>${count}</b></span>` : "").join("")}</div>
-      </div><div class="attention"><h2>Needs attention <span class="count">${issues.length}</span></h2>
+      </div>${this._snapshot ? this._comparison() : ""}
+      ${findings.length ? `<div class="attention"><h2>Network Doctor</h2>
+        ${findings.map((f) => `<button class="alert" data-pick="${esc(f.peer ? [f.id, f.peer].sort().join(":") : f.id)}">
+          <span class="weak">${icon("chart-timeline-variant")}</span><span><b>${esc(this._devices.get(f.id)?.name ?? f.name)}</b>
+          <small>${esc(findingText(f))}</small></span>${icon("chevron-right")}</button>`).join("")}</div>` : ""}
+      <div class="attention"><h2>Needs attention <span class="count">${issues.length}</span></h2>
       ${issues.map((item) => `<button class="alert" data-pick="${esc(item.id ?? item.key)}">
         <span class="${item.id || item.severe ? "poor" : "weak"}">${icon(item.id ? "access-point-off" : item.severe ? "alert-circle-outline" : "alert-outline")}</span>
         <span><b>${esc(item.name)}</b><small>${esc(item.issue)}</small></span>${icon("chevron-right")}</button>`).join("") ||
-        `<div class="calm">${icon("information-outline")}${counts.slice(0, 4).some(Boolean) ? "No issues detected in this poll." : "No signal measurements reported."}</div>`}
-      </div>`;
+        `<div class="calm">${icon("information-outline")}${counts.slice(0, 4).some(Boolean) ? "No issues in the available readings." : "No signal measurements reported."}</div>`}
+      </div>${changes.length ? `<div class="attention"><h2>Recent changes</h2>
+        <small>Last 24 h · Between successful scans</small>
+        ${changes.map((c) => `<div class="change"><b>${esc(c.name)}</b> · ${c.kind === "parent" ? "Changed parent" : c.kind === "seen" ? "Newly seen" : "No longer seen"}
+          <small>${esc(new Date(c.time * 1000).toLocaleString())}${c.kind === "parent" ? ` · ${esc(c.before)} → ${esc(c.after)}` : ""}</small></div>`).join("")}
+      </div>` : ""}
+      ${!this._snapshot && this._state.attributes.scan?.source ? `<details class="support">
+        <summary>Compatibility report</summary>
+        <small>Versions and scan counts only. Review before sharing.</small>
+        <pre>${esc(compatibilityReport(this._state.attributes, this._hass.config?.version))}</pre>
+        <button class="history" data-copy>Copy report</button><small role="status"></small>
+      </details>` : ""}`;
+  }
+
+  _comparison() {
+    const scan = this._state.attributes.scan;
+    const complete = scan?.status === "ok" && !scan.otbr_unavailable;
+    const changes = complete ? compareScans({ devices: this._devices, edges: this._links }, network(this._state, this._hass)) : [];
+    return `<div class="attention"><h2>Saved scan → live</h2>
+      <small>${complete ? "Devices, links, parent changes and signal shifts of at least 10 dB." : "Comparison paused until the live scan is complete."}</small>
+      ${changes.map((change) => `<div class="change">${esc(change)}</div>`).join("")}
+      ${complete && !changes.length ? "<div class='change'>No matching changes.</div>" : ""}</div>`;
   }
 
   _routeList() {
@@ -466,10 +732,11 @@ class ThreadMeshCard extends HTMLElement {
   }
 
   _routeDetail(n) {
-    const { options, path, best, reported } = this._route();
-    const tie = best && best.total === options[1]?.total;
+    const { options, path, best, reported, relayName, hasDirect, onward } = this._route();
+    const tie = best && options.some((p) => p !== best && p.matches && p.total === best.total);
     const direct = n.router ? "Direct" : this._reverse ? "Direct to parent" : "Direct from parent";
     const note = !best ? reported === 0 ? "The router reports this destination as unreachable."
+      : hasDirect != null ? "The reported routing data does not support a complete path. Try refreshing."
       : reported != null ? `Reported cost ${reported} does not match the available paths. Try refreshing.`
       : "Not enough routing data to trace this direction."
       : tie && best.direct ? "Direct and relayed paths tie. OpenThread prefers the direct link."
@@ -482,11 +749,13 @@ class ThreadMeshCard extends HTMLElement {
       ${path ? `<div class="path"><div><b>${path === best ? "Estimated path" : "Comparison path"}</b>
         ${path.total ? `<b>${path === best && reported != null ? "Reported cost" : "Cost"} ${path.total}</b>` : ""}</div>
         ${path.nodes.map((p) => esc(p.name)).join(" → ")}</div>` : ""}
+      ${relayName ? `<div class="evidence"><b>${hasDirect ? "Reported alternate relay" : "Reported next hop"}: ${esc(relayName)}</b>
+        ${onward != null ? `<small>Onward cost ${onward}, excluding the hop to this relay.</small>` : ""}</div>` : ""}
       <small>${note}</small>
       ${options?.[0]?.first ? `<h3>Compare paths</h3>${options.map((p) =>
         `<button class="route-row" data-via="${esc(p.first.id)}" aria-pressed="${path === p}">
           ${icon(p.direct ? "arrow-right" : "routes")}<span><b>${p.direct ? direct : "Via " + esc(p.first.name)}</b>
-          ${p === best || p.hint ? `<small>${[p === best && "Estimated", p.hint && "Matter relay"].filter(Boolean).join(" · ")}</small>` : ""}</span>
+          ${p === best || p.hint || p.relay ? `<small>${[p === best && "Estimated", p.relay && "OTBR relay", p.hint && "Matter relay"].filter(Boolean).join(" · ")}</small>` : ""}</span>
           <b>${p.direct ? "" : p.costs.filter(Boolean).join(" + ") + " = "}${p.total}</b></button>`
       ).join("")}` : ""}
       <small class="route-note">${!n.router && options?.[0]?.total ? "Costs exclude the child–parent link. " : ""}${options?.some((p) => p.hint)
@@ -511,14 +780,21 @@ class ThreadMeshCard extends HTMLElement {
   }
 
   _device(n) {
+    const impact = n.router && removalImpact(this._devices, n);
+    const names = (nodes) => nodes.map((node) => esc(node.name)).join(", ") || "None observed";
     const facts = [["Router ID", n.router_id], ["RLOC16", n.rloc16], ["Parent", this._devices.get(n.parent)?.name],
       ["Children", n.children], ["Vendor", n.vendor], ["Matter", n.matter], ["OTBR", n.otbr], ["Address", n.id]];
     return `<div class="device-title"><span class="glyph">${icon(n.icon)}</span><div><h2>${esc(n.name)}</h2>
       <small>${esc([n.kind, n.border && ROLE[n.role], n.area].filter(Boolean).join(" · "))}</small></div></div>
       ${n.issue ? `<div class="poor">${esc(n.issue)}</div>` : ""}
       <div class="actions">${n.deviceId ? `<a href="/config/devices/device/${encodeURIComponent(n.deviceId)}">${icon("open-in-new")} Device</a>` : ""}${this._history(n.sensor, "Signal history")}
-        <button class="history" data-metric="routes">${icon("routes")} Routes</button></div>
+        ${this._border ? `<button class="history" data-metric="routes">${icon("routes")} Routes</button>` : ""}</div>
       <dl>${facts.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+      ${impact ? `<details class="evidence"><summary>What if this router goes offline?</summary>
+        <p>Children needing a new parent: <b>${names(impact.children)}</b></p>
+        <p>Routers losing their known path: <b>${names(impact.lost)}</b></p>
+        <p>Routers with a remaining path: <b>${names(impact.remaining)}</b></p>
+        <small>Simulation only. Uses known two-way links to this border router. Missing readings, new parents and route changes can alter the outcome.</small></details>` : ""}
       <h3>Connections · ${n.links.length}</h3>
       ${n.links.map((l) => `<button class="peer" data-pick="${esc(l.key)}">${esc(this._devices.get(peerOf(l, n.id)).name)}
         <b class="${level(l.signal)}">${fmt(l.signal, " dBm")}</b>${icon("chevron-right")}</button>`).join("")}`;
@@ -526,6 +802,9 @@ class ThreadMeshCard extends HTMLElement {
 
   _link(l) {
     return `<h2>${esc(l.name)}</h2><small>${l.child ? "Parent and child" : "Router link"}</small>
+      ${l.child && l.signal != null && l.signal < -80 ? `<div class="evidence">Weak parent link. Try moving a powered Thread router closer to the child, then compare the same link with Rewind.</div>` : ""}
+      ${l.gap >= 15 ? `<div class="evidence"><b>${l.gap} dB imbalance</b><small>${esc(this._devices.get(l.a_rssi < l.b_rssi ? l.a : l.b).name)} hears the weaker signal. Check placement and compare both directions over time.</small></div>` : ""}
+      ${l.errors >= 20 && l.signal >= -70 && l.signal != null && l.gap != null ? `<div class="evidence">Strong signal but frequent frame errors. Check nearby 2.4 GHz interference and compare other links.</div>` : ""}
       ${["a", "b"].map((side) => {
         const n = this._devices.get(l[side]);
         const rssi = l[`${side}_rssi`], lq = l[`${side}_lq`], err = l[`${side}_err`];
@@ -581,9 +860,10 @@ class ThreadMeshCard extends HTMLElement {
       const total = tab.dataset.tab === "links" ? this._links.length : this._devices.size;
       tab.querySelector("span").textContent = on && items.length !== total ? `${items.length}/${total}` : total;
     }
+    const selected = this._selected();
     const head = links ? ["Device A", "Device B", "At A · dBm", "At B · dBm", "Max errors"] : ["Device", "Role", "Area", "Signal · dBm", "Links"];
     this._el(".results").innerHTML = `<div class="row heading">${head.map((h) => `<span>${h}</span>`).join("")}</div>` +
-      (items.map((x) => `<button class="row ${links ? "link" : "device"}${this._selected() === x ? " current" : ""}" data-pick="${esc(x.key ?? x.id)}">
+      (items.map((x) => `<button class="row ${links ? "link" : "device"}${selected === x ? " current" : ""}" data-pick="${esc(x.key ?? x.id)}">
         ${links ? this._linkRow(x) : this._deviceRow(x)}${icon("chevron-right")}</button>`).join("") ||
         `<div class="empty">No matching ${this._tab}.${q || filter !== "all" ? '<button class="outline" data-reset>Clear filters</button>' : ""}</div>`);
   }
@@ -608,6 +888,7 @@ class ThreadMeshCard extends HTMLElement {
   }
 
   _select(key, back = false) {
+    if (!this._devices) return;
     const current = this._selected();
     this._compare = null;
     if (this._metric === "routes") {
@@ -620,7 +901,7 @@ class ThreadMeshCard extends HTMLElement {
     const panel = this._el("aside");
     const keyboard = this.shadowRoot.activeElement?.matches(":focus-visible");
     panel.scrollTop = 0;
-    this._map(!!this._selection);
+    this._map(!!this._selection || this._devices.size > DETAIL_LIMIT);
     this._detail();
     this._rows();
     if (this._selection) {
@@ -635,18 +916,57 @@ class ThreadMeshCard extends HTMLElement {
     }
   }
 
+  async _rewind(updated) {
+    const entity_id = this._state.entity_id;
+    this._el(".notice").textContent = "";
+    if (updated) {
+      const request = this._loading = { type: "thread_mesh/snapshot", entity_id, updated };
+      this._header();
+      try {
+        const sample = await this._hass.callWS(request);
+        if (this._loading !== request || !this._el("header")) return;
+        if (!this._state.attributes.snapshots.includes(sample.updated)) throw new Error();
+        this._snapshot = sample;
+      } catch {
+        if (this._loading !== request || !this._el("header")) return;
+        this._loading = null;
+        this._el(".notice").textContent = "Saved scan unavailable. Try a different time or refresh the network.";
+        this._header();
+        return;
+      }
+    } else this._snapshot = null;
+    this._loading = this._selection = this._previous = this._compare = null;
+    this._metric = "signal";
+    this._zoom = 1;
+    this._reverse = false;
+    this._el("aside").scrollTop = 0;
+    this._render();
+  }
+
+  async _copyReport() {
+    const status = this._el(".support [role=status]");
+    try {
+      await navigator.clipboard.writeText(this._el(".support pre").textContent);
+      status.textContent = "Copied.";
+    } catch {
+      status.textContent = "Clipboard unavailable. Select the report above to copy it.";
+    }
+  }
+
   async _refresh() {
     if (this._pending) return;
-    this._pending = true;
+    const request = this._pending = { entity_id: this._state.entity_id };
     this._header();
     this._el(".notice").textContent = "";
     try {
-      await this._hass.callService("homeassistant", "update_entity", { entity_id: this._state.entity_id });
+      await this._hass.callService("homeassistant", "update_entity", request);
     } catch {
-      if (this._el(".notice")) this._el(".notice").textContent = "Refresh failed. Check the border router and try again.";
+      if (this._pending === request && this._el(".notice")) this._el(".notice").textContent = "Refresh failed. Check the network sensor and try again.";
     } finally {
-      this._pending = false;
-      if (this._el("header")) this._header();
+      if (this._pending === request) {
+        this._pending = null;
+        if (this._el("header")) this._header();
+      }
     }
   }
 
@@ -678,7 +998,7 @@ class ThreadMeshCard extends HTMLElement {
       const compare = d.via && d.via !== this._compare && d.via !== this._route()?.best?.first?.id;
       this._compare = compare ? d.via : null;
       if (d.direction) this._reverse = d.direction === "1";
-      this._map();
+      this._map(this._devices.size > DETAIL_LIMIT);
       this._detail();
       if (d.via || d.direction) {
         const selector = d.via ? `[data-via="${CSS.escape(d.via)}"]` : `[data-direction="${d.direction}"]`;
@@ -698,9 +1018,13 @@ class ThreadMeshCard extends HTMLElement {
       this._options = { query: d.tab ? this._options.query : "", filter: "all", sort: this._tab === "links" ? "weak" : "name" };
       this._controls();
       this._rows();
+    } else if ("copy" in d) {
+      this._copyReport();
     } else if (d.history) {
       this.dispatchEvent(new CustomEvent("hass-more-info", { bubbles: true, composed: true, detail: { entityId: d.history } }));
-    } else if ("refresh" in d) this._refresh();
+    } else if ("rewind" in d) this._rewind(this._state.attributes.snapshots[0]);
+    else if ("live" in d) this._rewind(null);
+    else if ("refresh" in d) this._refresh();
   }
 }
 
@@ -751,7 +1075,22 @@ const STYLE = `<style>
   .network, .updated { font-size: 13px; color: var(--muted); }
   .network { display: flex; align-items: center; gap: 7px; margin-top: 3px; }
   .network i, .legend i, .breakdown i { background: var(--tone); width: 8px; height: 8px; border-radius: 100%; flex: none; }
-  .network i { width: 7px; height: 7px; background: var(--strong); box-shadow: 0 0 0 3px color-mix(in srgb, var(--strong) 10%, transparent); margin-left: 2px; }
+  .network i { width: 7px; height: 7px; box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 10%, transparent); margin-left: 2px; }
+  .scan:not(:empty), .evidence { padding: 10px 12px; font-size: 13px; background: var(--soft); border-radius: 8px; margin: 12px 0; }
+  .scan:not(:empty) { margin: 0 4% 16px; border-left: 3px solid var(--weak); }
+  .timeline:not(:empty) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 0 4% 14px; padding: 8px 12px; background: var(--wash); border-radius: 10px; font-size: 13px; }
+  .timeline select { appearance: auto; background: var(--paper); padding: 6px; border-radius: 6px; max-width: 100%; }
+  .timeline button { margin-left: auto; }
+  .scan.ok { border-color: var(--accent); }
+  .scan.failed { border-color: var(--poor); }
+  .tools button[hidden] { display: none; }
+  .scan b { margin-right: 8px; }
+  .evidence summary, .support summary { cursor: pointer; color: var(--accent); font-weight: 500; }
+  .support { border-top: 1px solid var(--line); padding: 16px 20px; font-size: 13px; }
+  .support small { margin-top: 8px; }
+  .support pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; background: var(--wash); font: inherit; padding: 10px; border-radius: 8px; }
+  .change { font-size: 13px; padding: 9px 0; overflow-wrap: anywhere; }
+  .change + .change { border-top: 1px solid var(--line); }
   .refresh:disabled ha-icon { animation: spin 1.5s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg) } }
   .notice:not(:empty) { color: var(--poor); margin: 0 24px 12px; }
@@ -816,10 +1155,17 @@ const STYLE = `<style>
   .compact .node b { font-size: 12px; }
   .compact .glyph { background: none; height: 24px; }
   .compact .node small { display: none; }
+  .overview .node { width: 34px; height: 34px; padding: 0; border-radius: 50%; justify-content: center; }
+  .overview .node.router { border-radius: 9px; }
+  .overview .node .caption { display: none; }
+  .overview .node .glyph { background: none; width: 20px; height: 20px; }
+  .overview .edge { stroke-width: 1.7; }
+  .overview .edge.child path:first-of-type { stroke-width: 1.5; }
   .compact .badge { font-size: 11.5px; min-width: 34px; height: 22px; padding: 0 5px; }
   aside { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; scroll-margin-top: 72px; }
   .summary, .attention, .detail { padding: 20px; }
-  .stats { display: grid; grid-template-columns: repeat(3, 1fr); margin: 16px 0 22px; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); margin: 16px 0 16px; }
+  .summary > small { margin-bottom: 16px; grid-column: 1 / -1; }
   .stats div { text-align: center; border-right: 1px solid var(--line); }
   .stats div:last-child { border: none; }
   .stats strong { font-size: 26px; line-height: 1.2; letter-spacing: -.5px; }
@@ -906,6 +1252,7 @@ const STYLE = `<style>
     .summary { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; align-items: center; }
     .summary h2, .summary .stats { grid-column: 1; }
     .summary h3 { grid-column: 2; grid-row: 1; }
+    .summary > small { grid-row: 4; margin: 12px 0 0; }
     .summary .stats { margin: 12px 0 0; grid-row: 2 / 4; }
     .attention { padding-bottom: 6px; }
     .controls { width: 100%; margin-bottom: 12px; }
@@ -919,7 +1266,7 @@ const STYLE = `<style>
     h1 { font-size: 19px; } h2 { font-size: 16px; }
     .updated, .network { font-size: 12px; }
     .refresh { padding: 0; width: 36px; height: 36px; }
-    .refresh span, .updated > span { display: none; }
+    .refresh span, .updated > span, header:has([data-rewind]) .updated { display: none; }
     main { margin: 0 10px; gap: 12px; --map-h: 594px; }
     .map, aside { border-radius: 13px; }
     .tools { padding: 10px 10px 2px; gap: 4px; }
@@ -931,6 +1278,7 @@ const STYLE = `<style>
     .legend span { gap: 4px; }
     .legend .child-key { display: none; }
     .summary { display: block; }
+    .summary > small { margin: 0 0 16px; }
     .summary .stats { margin: 12px 0 16px; }
     .table { margin-inline: 12px; }
     .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -971,11 +1319,11 @@ const STYLE = `<style>
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>`;
 
-if (!customElements.get("thread-mesh-card")) {
-  customElements.define("thread-mesh-card", ThreadMeshCard);
+if (!customElements.get("thread-mesh-diagnostics-card")) {
+  customElements.define("thread-mesh-diagnostics-card", ThreadMeshCard);
   window.customCards = window.customCards || [];
   window.customCards.push({
-    type: "thread-mesh-card", name: "Thread Mesh",
+    type: "thread-mesh-diagnostics-card", name: "Thread Mesh Diagnostics",
     description: "Interactive Thread topology, device diagnostics and directional link history.",
   });
 }
