@@ -7,9 +7,11 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.loader import async_get_loaded_integration
 
 from .const import CONF_LINKS, DOMAIN
 from .coordinator import MeshCoordinator, MeshData
+from .history import DAY
 from .mesh import Link, display_name, serialize, weakest
 
 PARALLEL_UPDATES = 0
@@ -48,6 +50,11 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(discover))
 
 
+def _sensor_key(coordinator: MeshCoordinator, ext: str) -> str:
+    """Scope new Matter sensors to the network; preserve existing OTBR IDs."""
+    return ext if coordinator.otbr else f"{coordinator.config_entry.unique_id}_{ext}"
+
+
 def _device_info(coordinator: MeshCoordinator, ext: str) -> dict:
     """Attach to the Matter device when there is one, else to our own device."""
     node = coordinator.data.nodes[ext]
@@ -61,7 +68,9 @@ def _device_info(coordinator: MeshCoordinator, ext: str) -> dict:
         }
     return {
         "_attr_device_info": dr.DeviceInfo(
-            identifiers={(DOMAIN, ext)}, name=display_name(node), model=node.vendor
+            identifiers={(DOMAIN, _sensor_key(coordinator, ext))},
+            name=display_name(node),
+            model=node.vendor,
         )
     }
 
@@ -85,32 +94,55 @@ class NetworkSensor(CoordinatorEntity[MeshCoordinator], SensorEntity):
     _attr_has_entity_name = True
     _attr_translation_key = "network"
     _attr_icon = "mdi:graph-outline"
-    _unrecorded_attributes = frozenset({"nodes", "links", "border_router", "updated", "network"})
+    _unrecorded_attributes = frozenset(
+        {
+            "nodes",
+            "links",
+            "border_router",
+            "updated",
+            "network",
+            "scan",
+            "snapshots",
+            "findings",
+            "integration_version",
+        }
+    )
 
     def __init__(self, coordinator: MeshCoordinator) -> None:
         super().__init__(coordinator)
         entry = coordinator.config_entry
         self._attr_unique_id = f"{entry.unique_id}_network"
+        self._version = str(async_get_loaded_integration(coordinator.hass, DOMAIN).version)
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, entry.unique_id)},
             name=entry.title,
-            manufacturer="OpenThread",
-            model="Border Router",
+            manufacturer="OpenThread" if coordinator.otbr else None,
+            model="Border Router" if coordinator.otbr else "Thread network (Matter)",
             entry_type=dr.DeviceEntryType.SERVICE,
         )
 
     @property
-    def native_value(self) -> int:
-        return len(self.coordinator.data.nodes)
+    def native_value(self) -> int | None:
+        data = self.coordinator.data
+        return len(data.nodes) if data.scan["status"] != "failed" else None
 
     @property
     def extra_state_attributes(self) -> dict:
         data = self.coordinator.data
+        history = self.coordinator.history
         return {
             **serialize(data.nodes, data.links),
+            "snapshots": [
+                s["updated"]
+                for s in history.get("samples", [])
+                if data.updated - DAY <= s["updated"] < data.updated
+            ],
+            "findings": history.get("findings", []) if data.scan["status"] == "ok" else [],
             "border_router": data.border_router,
             "network": self.coordinator.config_entry.title,
+            "integration_version": self._version,
             "updated": data.updated,
+            "scan": data.scan,
         }
 
 
@@ -124,7 +156,7 @@ class NodeSignal(CoordinatorEntity[MeshCoordinator], SensorEntity):
     def __init__(self, coordinator: MeshCoordinator, ext: str) -> None:
         super().__init__(coordinator)
         self.ext = ext
-        self._attr_unique_id = f"{ext}_signal"
+        self._attr_unique_id = f"{_sensor_key(coordinator, ext)}_signal"
         for name, value in _device_info(coordinator, ext).items():
             setattr(self, name, value)
 
@@ -168,7 +200,7 @@ class LinkSignal(CoordinatorEntity[MeshCoordinator], SensorEntity):
         self.observer = observer
         self.peer = peer
         nodes = coordinator.data.nodes
-        self._attr_unique_id = f"{observer}_{peer}_rssi"
+        self._attr_unique_id = f"{_sensor_key(coordinator, observer)}_{peer}_rssi"
         self._attr_translation_placeholders = {
             "peer": display_name(nodes[peer]) if peer in nodes else peer[-4:]
         }

@@ -1,7 +1,6 @@
-"""Poll the border router and, if available, Matter neighbor tables."""
+"""Poll a single Thread network through Matter, OTBR or both."""
 
 import asyncio
-import base64
 import logging
 import time
 from dataclasses import dataclass
@@ -9,28 +8,27 @@ from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import CONF_INTERVAL, CONF_MATTER, CONF_URL, DEFAULT_INTERVAL, DOMAIN
-from .mesh import MATTER_ROLES, Link, MatterInfo, Mesh, Node, parse_rloc
+from .const import CONF_INTERVAL, CONF_MATTER, CONF_PAN, CONF_URL, DEFAULT_INTERVAL, DOMAIN
+from .history import DAY, record
+from .matter import pan_id, read_matter
+from .mesh import Link, Mesh, Node, parse_rloc, serialize
 from .otbr import OtbrClient, OtbrError, diagnostic_task
 
 _LOGGER = logging.getLogger(__name__)
 
 # Basic TLVs every Thread device answers. MeshDiag queries (children, routerNeighbors)
 # are newer and some routers ignore them, so they go in a separate task.
-BASIC = ["extAddress", "rloc16", "route", "childTable", "vendorName", "vendorModel"]
+CORE = ["extAddress", "rloc16", "route", "childTable"]
+BASIC = [*CORE, "vendorName", "vendorModel"]
 MESHDIAG = ["extAddress", "children", "routerNeighbors"]
+ENHANCED = ["extAddress", "rloc16", "enhancedRoute"]
 TASK_TIMEOUT = 20
+RETRY_TIMEOUT = 8
 POLL_BUDGET = 100
-MATTER_TIMEOUT = 15
-MATTER_CONCURRENCY = 6
-ROLE_PATH = "0/53/1"
-TABLE_PATH = "0/53/7"
-ROUTE_PATH = "0/53/8"
-RLOC_PATH = "0/53/64"
 
 
 @dataclass
@@ -39,20 +37,28 @@ class MeshData:
     links: list[Link]
     border_router: str | None
     updated: float
+    scan: dict
 
 
-def _thread_ext(attributes: dict) -> str | None:
-    """Extended address from General Diagnostics NetworkInterfaces (type 4 = Thread)."""
-    for iface in attributes.get("0/51/0") or ():
-        if not isinstance(iface, dict) or iface.get("7") != 4:
-            continue
-        try:
-            raw = base64.b64decode(iface["4"], validate=True)
-        except (KeyError, TypeError, ValueError):
-            continue
-        if len(raw) == 8:
-            return raw.hex()
-    return None
+def _routes(diag: dict) -> list | None:
+    route = diag.get("route")
+    rows = route.get("routeData") if isinstance(route, dict) else None
+    return rows if isinstance(rows, list) and all(isinstance(row, dict) for row in rows) else None
+
+
+def _extended(diag: dict) -> bool:
+    return any(isinstance(diag.get(key), list) for key in ("children", "routerNeighbors"))
+
+
+def history_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    return Store(
+        hass,
+        1,
+        f"{DOMAIN}.{entry.entry_id}",
+        private=True,
+        atomic_writes=True,
+        serialize_in_event_loop=False,
+    )
 
 
 class MeshCoordinator(DataUpdateCoordinator[MeshData]):
@@ -64,141 +70,209 @@ class MeshCoordinator(DataUpdateCoordinator[MeshData]):
             name=DOMAIN,
             update_interval=timedelta(minutes=entry.options.get(CONF_INTERVAL, DEFAULT_INTERVAL)),
         )
-        self.otbr = OtbrClient(async_get_clientsession(hass), entry.data[CONF_URL])
-        self.use_matter = entry.options.get(CONF_MATTER, True)
+        url = entry.data.get(CONF_URL)
+        self.otbr = OtbrClient(async_get_clientsession(hass), url) if url else None
+        self.pan = entry.data.get(CONF_PAN)
+        self.use_matter = not self.otbr or entry.options.get(CONF_MATTER, True)
+        self._store = history_store(hass, entry)
+        self.history: dict = {}
+        self._enhanced_supported: bool | None = None
+
+    async def _async_setup(self) -> None:
+        saved = await self._store.async_load()
+        if saved and saved["matter"] == self.use_matter:
+            self.history = saved["history"]
+        elif saved:
+            # Changing data sources can look like devices leaving or joining.
+            await self._store.async_remove()
 
     async def _async_update_data(self) -> MeshData:
         deadline = time.monotonic() + POLL_BUDGET
-        try:
-            br = await self.otbr.node()
-        except OtbrError as err:
-            raise UpdateFailed(f"Border router unreachable: {err}") from err
-        leader = (br.get("leaderData") or {}).get("leaderRouterId")
-        br_rloc = parse_rloc(br.get("rloc16"))
+        br = {}
+        if self.otbr:
+            try:
+                candidate = await self.otbr.node()
+                pan = pan_id(candidate.get("extPanId"))
+                if str(candidate.get("extAddress", "")).lower() != self.config_entry.unique_id:
+                    raise OtbrError("Border router identity changed")
+                if self.pan and pan != self.pan:
+                    raise OtbrError("Thread network identity changed or unavailable")
+                if not self.pan and pan:
+                    # Pin pre-0.8 entries without changing existing entity IDs.
+                    self.pan = pan
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry, data={**self.config_entry.data, CONF_PAN: pan}
+                    )
+                br = candidate
+            except OtbrError as err:
+                if not self.use_matter or not self.pan:
+                    raise UpdateFailed(f"Border router unavailable: {err}") from err
+                _LOGGER.debug("Using Matter only: %s", err)
 
         mesh = Mesh()
-        matter_task = asyncio.create_task(self._matter(deadline)) if self.use_matter else None
+        task = (
+            asyncio.create_task(read_matter(self.hass, self.pan, deadline))
+            if self.use_matter and self.pan
+            else None
+        )
         try:
-            await self._otbr(mesh, br_rloc, leader, deadline)
+            if self.otbr:
+                scan = await self._otbr(
+                    mesh,
+                    parse_rloc(br.get("rloc16")),
+                    (br.get("leaderData") or {}).get("leaderRouterId"),
+                    deadline,
+                )
         finally:
-            infos = await matter_task if matter_task else []
+            infos = await task if task else []
         for info in infos:
             mesh.add_matter(info)
+        responded = sum(info.status == "ok" for info in infos)
+        if not self.otbr:
+            status = "ok" if responded == len(infos) else "partial"
+            scan = {
+                "source": "matter",
+                "expected": len(infos),
+                "responded": responded,
+                "extended": None,
+                "status": status if responded else "failed",
+            }
+        elif infos or not br:
+            scan.update(source="combined", matter_expected=len(infos), matter_responded=responded)
+            if not br:
+                scan["otbr_unavailable"] = True
+            if scan["status"] == "failed" and responded:
+                scan["status"] = "partial"
+        else:
+            scan["source"] = "otbr"
         nodes, links = mesh.build()
         br_ext = str(br.get("extAddress") or "").lower() or None
         if br_ext in nodes:
             nodes[br_ext].border_router = True
-        return MeshData(nodes, links, br_ext, time.time())
+        updated = time.time()
+        if scan["status"] == "ok":
+            snapshot = {**serialize(nodes, links), "border_router": br_ext, "updated": updated}
+            history, changes, alerts = record(self.history, snapshot)
+            await self._store.async_save({"matter": self.use_matter, "history": history})
+            self.history = history
+            for event, items in (("change", changes), ("alert", alerts)):
+                for item in items:
+                    self.hass.bus.async_fire(
+                        f"{DOMAIN}_{event}",
+                        {"entry_id": self.config_entry.entry_id, "time": updated, **item},
+                    )
+        samples = self.history.get("samples", [])
+        scan["last_success"] = samples[0]["updated"] if samples else None
+        scan["changes"] = [
+            c for c in self.history.get("changes", []) if c["time"] >= updated - DAY
+        ][:20]
+        return MeshData(nodes, links, br_ext, updated, scan)
 
-    async def _otbr(self, mesh: Mesh, br_rloc: int | None, leader: int | None, deadline: float):
-        if br_rloc is None:
-            return
-        # The border router first, to learn the router ids it can route to.
-        first = await self._run(
-            [diagnostic_task(f"0x{br_rloc:04x}", BASIC + MESHDIAG[1:], TASK_TIMEOUT)], deadline
+    async def _otbr(
+        self, mesh: Mesh, br_rloc: int | None, leader: int | None, deadline: float
+    ) -> dict:
+        scan = {"expected": None, "responded": 0, "extended": 0, "status": "failed"}
+        if br_rloc is None or br_rloc >= 0xFC00:
+            return scan
+        dest = f"0x{br_rloc:04x}"
+        (first,) = await self._run(
+            [diagnostic_task(dest, BASIC + MESHDIAG[1:], TASK_TIMEOUT)], deadline
         )
-        if first[0]:
-            mesh.add_otbr(first[0], border_router=True, leader_router_id=leader)
-        own = br_rloc >> 10
+        br = first or {}
+        if _routes(br) is None or not br.get("extAddress"):
+            # Keep the POSTs separate: some builds reject a whole batch for one unknown TLV.
+            (basic,) = await self._run([diagnostic_task(dest, BASIC, TASK_TIMEOUT)], deadline)
+            br.update(basic or {})
+            if not _extended(br):
+                (extra,) = await self._run(
+                    [diagnostic_task(dest, MESHDIAG, TASK_TIMEOUT)], deadline
+                )
+                br.update(extra or {})
+
+        routes = _routes(br)
         routers = sorted(
             {
-                r["routeId"]
-                for r in ((first[0] or {}).get("route") or {}).get("routeData") or ()
-                if type(r.get("routeId")) is int and r["routeId"] != own
+                rid << 10
+                for row in routes or ()
+                if type(rid := row.get("routeId")) is int and 0 <= rid < 63 and rid != br_rloc >> 10
             }
         )
-        tasks = []
-        for rid in routers:
-            dest = f"0x{rid << 10:04x}"
-            tasks.append(diagnostic_task(dest, BASIC, TASK_TIMEOUT))
-            tasks.append(diagnostic_task(dest, MESHDIAG, TASK_TIMEOUT))
-        if not tasks:
+        if routes is not None:
+            scan["expected"] = len(routers) + 1
+        diagnostics = {br_rloc: br}
+        if routers:
+            # A rejected MeshDiag batch must not discard the basic results.
+            for types in (BASIC, MESHDIAG):
+                tasks = [diagnostic_task(f"0x{addr:04x}", types, TASK_TIMEOUT) for addr in routers]
+                for addr, result in zip(routers, await self._run(tasks, deadline), strict=True):
+                    if result:
+                        diagnostics.setdefault(addr, {}).update(result)
+
+        # Some routers answer a standalone request without vendor TLVs but miss
+        # one or both batches. Keep any good tables and respect the scan budget.
+        for addr in routers:
+            diag = diagnostics.get(addr, {})
+            if _routes(diag) is not None and _extended(diag) and diag.get("extAddress"):
+                continue
+            if deadline - time.monotonic() < RETRY_TIMEOUT:
+                break
+            task = diagnostic_task(f"0x{addr:04x}", CORE + MESHDIAG[1:], RETRY_TIMEOUT)
+            (retry,) = await self._run([task], deadline)
+            if not retry or not retry.get("extAddress"):
+                continue
+            if not diag.get("extAddress"):
+                diagnostics[addr] = retry
+            elif diag["extAddress"] == retry["extAddress"]:
+                diagnostics[addr] = {**retry, **diag}
+
+        await self._enhanced(diagnostics, br_rloc, deadline)
+        complete = 0
+        for addr, diag in diagnostics.items():
+            if _routes(diag) is None:
+                diag.pop("route", None)
+            for key in ("children", "routerNeighbors", "childTable"):
+                rows = diag.get(key)
+                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                    diag.pop(key, None)
+            if "route" not in diag and not _extended(diag) and "childTable" not in diag:
+                continue  # An extAddress alone is not a diagnostic result.
+            diag["rloc16"] = addr
+            if not mesh.add_otbr(diag, border_router=addr == br_rloc, leader_router_id=leader):
+                continue
+            scan["responded"] += 1
+            if _extended(diag):
+                scan["extended"] += 1
+                if "route" in diag:
+                    complete += 1
+        if scan["responded"]:
+            scan["status"] = "ok" if complete == scan["expected"] else "partial"
+        return scan
+
+    async def _enhanced(self, diagnostics: dict[int, dict], br_rloc: int, deadline: float) -> None:
+        """Probe TLV 37 locally first. Never risk the regular tasks on an unknown type."""
+        if self._enhanced_supported is False or _routes(diagnostics[br_rloc]) is None:
             return
-        results = await self._run(tasks, deadline)
-        for i in range(0, len(results), 2):
-            basic, meshdiag = results[i], results[i + 1]
-            rloc = routers[i // 2] << 10
-            if basic:
-                mesh.add_otbr(basic, border_router=False, leader_router_id=leader)
-            if meshdiag:
-                mesh.add_otbr(
-                    {**meshdiag, "rloc16": rloc}, border_router=False, leader_router_id=leader
-                )
-            if not basic and not meshdiag:
-                _LOGGER.debug("Router 0x%04x did not answer diagnostics", rloc)
+        addresses = [addr for addr, diag in diagnostics.items() if _routes(diag) is not None]
+        # On subsequent scans all supported requests can share a single POST.
+        batches = [addresses] if self._enhanced_supported else [[br_rloc], addresses[1:]]
+        for batch in batches:
+            if not batch or time.monotonic() >= deadline:
+                return
+            tasks = [diagnostic_task(f"0x{addr:04x}", ENHANCED, TASK_TIMEOUT) for addr in batch]
+            results = await self._run(tasks, deadline)
+            for addr, result in zip(batch, results, strict=True):
+                routes = (result or {}).get("enhancedRoute")
+                if addr == br_rloc and self._enhanced_supported is None:
+                    self._enhanced_supported = isinstance(routes, list)
+                    if not self._enhanced_supported:
+                        return
+                if isinstance(routes, list):
+                    diagnostics[addr]["enhancedRoute"] = routes
 
     async def _run(self, tasks: list[dict], deadline: float) -> list[dict | None]:
+        assert self.otbr is not None
         try:
             return await self.otbr.run(tasks, deadline)
         except OtbrError as err:
             _LOGGER.debug("Diagnostic tasks failed: %s", err)
             return [None] * len(tasks)
-
-    async def _matter(self, deadline: float) -> list[MatterInfo]:
-        entries = self.hass.config_entries.async_loaded_entries("matter")
-        if not entries:
-            return []
-        try:
-            from homeassistant.components.matter.helpers import get_node_device_identifier
-
-            client = entries[0].runtime_data.adapter.matter_client
-            server = client.server_info
-            nodes = client.get_nodes()
-        except (AttributeError, ImportError) as err:
-            _LOGGER.debug("Matter client unavailable: %s", err)
-            return []
-        if server is None:
-            return []
-        registry = dr.async_get(self.hass)
-        slots = asyncio.Semaphore(MATTER_CONCURRENCY)
-
-        async def read(node) -> MatterInfo | None:
-            attrs = node.node_data.attributes
-            ext = _thread_ext(attrs)
-            if ext is None:
-                return None
-            record = registry.async_get_device_by_identifier(
-                get_node_device_identifier(server, node.node_id), entries[0].entry_id
-            )
-            name = (record.name_by_user or record.name) if record else None
-            info = MatterInfo(
-                ext,
-                name or f"Matter node {node.node_id}",
-                record.id if record else None,
-                parse_rloc(attrs.get(RLOC_PATH)),
-                MATTER_ROLES.get(attrs.get(ROLE_PATH)),
-                None,
-                "offline" if not node.available else "timeout",
-            )
-            if not node.available:
-                return info
-            async with slots:
-                remaining = deadline - time.monotonic()
-                if remaining <= 1:
-                    info.status = "skipped"
-                    return info
-                try:
-                    async with asyncio.timeout(min(MATTER_TIMEOUT, remaining)):
-                        result = await client.read_attribute(
-                            node.node_id, [ROLE_PATH, TABLE_PATH, ROUTE_PATH, RLOC_PATH]
-                        )
-                except TimeoutError:
-                    return info
-                except Exception as err:  # noqa: BLE001 - the client raises many types
-                    _LOGGER.debug("Matter node %s read failed: %r", node.node_id, err)
-                    info.status = "error"
-                    return info
-            if isinstance(result, dict):
-                if isinstance(result.get(TABLE_PATH), list):
-                    info.neighbors = result[TABLE_PATH]
-                    info.status = "ok"
-                else:
-                    info.status = "unsupported"
-                if isinstance(result.get(ROUTE_PATH), list):
-                    info.routes = result[ROUTE_PATH]
-                info.role = MATTER_ROLES.get(result.get(ROLE_PATH), info.role)
-                info.rloc16 = parse_rloc(result.get(RLOC_PATH)) or info.rloc16
-            return info
-
-        results = await asyncio.gather(*(read(node) for node in nodes))
-        return [info for info in results if info]

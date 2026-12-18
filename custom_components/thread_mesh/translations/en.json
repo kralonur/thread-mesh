@@ -2,24 +2,36 @@
   "config": {
     "step": {
       "user": {
-        "title": "Thread Mesh",
-        "description": "OpenThread Border Router REST API, usually on port 8081.",
+        "title": "Choose a Thread network",
+        "description": "Choose OTBR for router diagnostics and optional Matter readings, or Matter for a map based on devices paired with Home Assistant. Matter-only scans cannot identify the border router. Add each network once.",
         "data": {
-          "url": "Border router URL",
+          "source": "Network and source"
+        }
+      },
+      "setup": {
+        "title": "Thread Mesh",
+        "description": "Matter reads can shorten battery life. When using OTBR, only devices with a matching extended PAN ID are included from Matter.",
+        "data": {
+          "url": "OTBR base URL (usually http://host:8081)",
           "interval": "Polling interval",
           "matter": "Also read Matter neighbor tables",
           "link_sensors": "Signal sensor for every link direction"
         },
         "data_description": {
-          "link_sensors": "Adds one RSSI sensor per direction of every link, so each link has its own history."
+          "matter": "Reading Matter devices on every scan can shorten battery life, especially at short polling intervals.",
+          "link_sensors": "Adds one RSSI sensor per direction of every link, so each link has its own history.",
+          "url": "If no Matter network was detected, check that Matter is loaded and that your Thread devices report their extended PAN ID."
         }
       }
     },
     "error": {
-      "cannot_connect": "Could not reach the border router REST API at this URL."
+      "cannot_connect": "Could not reach the border router REST API at this URL.",
+      "unsupported_actions": "This OTBR does not support /api/actions. If you have compatible Matter devices, restart setup and select Matter instead."
     },
     "abort": {
-      "already_configured": "This border router is already configured."
+      "already_configured": "This Thread network or border router is already configured.",
+      "source_unavailable": "The selected source is no longer available. Check the Matter or OTBR integration and try again.",
+      "network_changed": "This border router is configured for another Thread network. Remove the previous entry before adding it again."
     }
   },
   "options": {
@@ -31,6 +43,7 @@
           "link_sensors": "Signal sensor for every link direction"
         },
         "data_description": {
+          "matter": "Reading Matter devices on every scan can shorten battery life, especially at short polling intervals.",
           "link_sensors": "Adds one RSSI sensor per direction of every link, so each link has its own history."
         }
       }
