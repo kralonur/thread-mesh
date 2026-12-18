@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Thread Mesh · Interactive demo</title>
+  <link rel="icon" href="data:,">
+  <style>
+    body {
+      margin: auto;
+      max-width: 1280px;
+      padding: clamp(8px, 2vw, 32px);
+      background: #f0f4fa;
+      font: 15px system-ui, sans-serif;
+    }
+    thread-mesh-diagnostics-card {
+      display: block;
+      border-radius: 20px;
+      overflow: hidden;
+      background: var(--ha-card-background, white);
+      box-shadow: 0 1px 3px #152b4a12, 0 10px 40px #152b4a0c;
+    }
+    [role=status]:not(:empty) {
+      position: fixed;
+      inset: auto 12px 24px;
+      margin: auto;
+      width: fit-content;
+      background: #203252;
+      color: white;
+      padding: 12px 18px;
+      border-radius: 12px;
+      box-shadow: 0 4px 20px #0002;
+      z-index: 10;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { background: #101622; --ha-card-background: #1b2433; --primary-text-color: #fff; }
+    }
+  </style>
+</head>
+<body>
+  <thread-mesh-diagnostics-card></thread-mesh-diagnostics-card>
+  <div role="status"></div>
+  <script src="../custom_components/thread_mesh/thread-mesh-card.js"></script>
+  <script type="module">
+
+    // Small stand-ins for the Home Assistant elements used by the card.
+    const paths = {
+      'graph-outline': 'M7 8l3 8m4 0 4-6M8 5l8 2M8 5a3 3 0 1 0-6 0 3 3 0 1 0 6 0M22 7a3 3 0 1 0-6 0 3 3 0 1 0 6 0M14 19a3 3 0 1 0-6 0 3 3 0 1 0 6 0',
+      history: 'M3 11a9 9 0 1 1 2 7M3 4v7h7m2-4v6l3 2',
+      refresh: 'M20 10a8 8 0 1 0-1 7M20 4v6h-6',
+      signal: 'M4 20v-3m5 3v-7m5 7V9m5 11V4',
+      'chart-bar': 'M3 20h18M6 16V9h2v7zm5 0V4h2v12zm5 0v-5h2v5z',
+      'alert-circle-outline': 'M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0M12 7v6m0 4v-.2',
+      'alert-outline': 'M12 3 1 21h22zM12 10v4m0 3v.2',
+      routes: 'M12 22V2M5 5h13l3 3-3 3H5zM19 14H6l-3 3 3 3h13z',
+      minus: 'M5 12h14', plus: 'M5 12h14M12 5v14',
+      'image-filter-center-focus': 'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0',
+      'router-wireless': 'M3 14h18v7H3zM6 18h1m3 0h1m1-4v-4M5 5Q12-1 19 5M8 8q4-3 8 0',
+      'power-socket-eu': 'M3 3h18v18H3zM18 12a6 6 0 1 0-12 0 6 6 0 1 0 12 0M10 12v.2m4 0V12',
+      'lightbulb-outline': 'M9 17c0-4-4-3-4-8a7 7 0 1 1 14 0c0 5-4 4-4 8zM10 21h4',
+      'lock-outline': 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2',
+      thermostat: 'M9 13V5a3 3 0 0 1 6 0v8a5 5 0 1 1-6 0M12 17v-7',
+      sleep: 'M3 10h7l-7 10h7M13 4h8l-8 10h8',
+      'access-point': 'M5 5q-6 7 0 14M19 5q6 7 0 14M8 8q-4 4 0 8m8-8q4 4 0 8m-3-4h-2',
+      'chevron-right': 'M9 6l6 6-6 6', 'chevron-down': 'M6 9l6 6 6-6',
+      'arrow-left': 'M20 12H4l7-7m-7 7 7 7', 'arrow-right': 'M4 12h16l-7-7m7 7-7 7',
+      close: 'M5 5l14 14M5 19 19 5', 'open-in-new': 'M9 4H4v16h16v-5M13 3h8v8m0-8L10 14',
+      'chart-timeline-variant': 'M3 3v17h18M6 14l5-5 4 3 6-7',
+      'link-variant': 'M10 8H6a4 4 0 0 0 0 8h4m4 0h4a4 4 0 0 0 0-8h-4M8 12h8',
+      devices: 'M10 17H2V4h17v3M6 17v3H3h7M14 10h8v11h-8z',
+      magnify: 'M17 10a7 7 0 1 0-14 0 7 7 0 1 0 14 0M15 15l6 6',
+      'filter-variant': 'M2 6h20M6 12h12M10 18h4', sort: 'M3 6h18M3 12h12M3 18h6',
+      'source-branch': 'M6 3v18M6 17c0-8 12-3 12-12m-3 3 3-3 3 3',
+      'swap-horizontal': 'M3 8h18l-4-4m4 12H3l4 4',
+    };
+    customElements.define('ha-icon', class extends HTMLElement {
+      connectedCallback() {
+        const path = paths[this.getAttribute('icon').slice(4)];
+        this.innerHTML = `<svg viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${path || ''}"/></svg>`;
+      }
+    });
+    customElements.define('ha-relative-time', class extends HTMLElement {
+      set datetime(date) {
+        const minutes = Math.floor((Date.now() - date) / 60000);
+        this.textContent = minutes ? `${minutes} min ago` : 'just now';
+      }
+    });
+
+    const card = document.querySelector('thread-mesh-diagnostics-card');
+    const status = document.querySelector('[role=status]');
+    let timer;
+    function explain(message) {
+      status.textContent = message;
+      clearTimeout(timer);
+      timer = setTimeout(() => status.textContent = '', 3500);
+    }
+    card.addEventListener('hass-more-info', () => explain('Signal history is only available in Home Assistant.'));
+    card.addEventListener('click', event => {
+      if (event.composedPath().some(el => el.localName === 'a')) {
+        event.preventDefault();
+        explain('Device settings are only available in Home Assistant.');
+      }
+    });
+
+    const entity = 'sensor.willow_thread_mesh';
+    const dark = matchMedia('(prefers-color-scheme: dark)');
+    const hass = {
+      states: {}, entities: {}, devices: {}, areas: {}, themes: { darkMode: dark.matches },
+      config: { version: '2026.12.2' },
+      callService() { explain('Demo only — no network scan was requested.'); },
+    };
+    const matterOnly = location.hash === '#matter';
+    const nodes = [], links = [];
+    function register(entity_id, device_id, attributes, platform = 'thread_mesh') {
+      hass.entities[entity_id] = { entity_id, device_id, platform };
+      hass.states[entity_id] = { entity_id, attributes };
+    }
+    function device(id, name, area, domain, rloc16, parent, routes) {
+      const border_router = nodes.length === 0;
+      const role = parent ? 'sleepy' : border_router ? 'leader' : 'router';
+      nodes.push({ id, name, role, border_router, rloc16, parent, routes, device_id: id,
+        router_id: parent ? null : Number(rloc16) >> 10, otbr: 'ok', matter: border_router ? null : 'ok' });
+      hass.devices[id] = { name_by_user: name, area_id: area };
+      hass.areas[area] = { name: area };
+      if (domain) register(`${domain}.${id}`, id, { device_class: domain === 'switch' ? 'outlet' : null }, 'matter');
+      register(`sensor.signal_${id}`, id, { extended_address: id });
+      return id;
+    }
+    // The far router can reach the border at cost 2 via the hall or 4 via the kitchen.
+    const hub = device('da91ac37e054b206', 'Home hub', 'Living room', null, '0x1000', null,
+      {8: {cost: 1}, 12: {cost: 2, direct: false, next_hop: 8, next_cost: 1}, 16: {cost: 2}});
+    const hall = device('8e4762f3ad68b917', 'Hall light', 'Hallway', 'light', '0x2000', null, {4: {cost: 1}});
+    const desk = device('ce80a69c34b57e12', 'Desk lamp', 'Office', 'light', '0x3000', null, {4: {cost: 2, direct: false, next_hop: 8, next_cost: 1}});
+    const plug = device('de637aadf0731e4b', 'Kitchen plug', 'Kitchen', 'switch', '0x4000', null, {4: {cost: 2}});
+    const lock = device('7af8c6a5d2e09413', 'Front lock', 'Entry', 'lock', '0x2001', hall);
+    const heat = device('c249ac740036d18a', 'Radiator', 'Bedroom', 'climate', '0x2002', hall);
+    const door = device('8a27490f16bed371', 'Patio door', 'Patio', null, '0x4001', plug);
+    const leak = device('a285c41e6f839b04', 'Leak sensor', 'Kitchen', null, '0x4002', plug);
+    function link(a, b, a_rssi, b_rssi, a_lq, b_lq, a_err, b_err, child = false) {
+      links.push({ a, b, a_rssi, b_rssi, a_lq, b_lq, a_err, b_err, child });
+      register(`sensor.link_${a}_${b}`, a, { peer_extended_address: b });
+      register(`sensor.link_${b}_${a}`, b, { peer_extended_address: a });
+    }
+    link(hub, hall, -52, -58, 3, 3, 0, 0.2);
+    link(hall, desk, -63, -68, 3, 3, 1.3, 0.5);
+    link(hub, plug, -66, -73, 3, 2, 1.4, 2.8);
+    link(plug, desk, -76, -71, 2, 2, 6.7, 3.1);
+    link(hall, lock, -62, -59, 3, 3, 0.3, 0, true);
+    link(hall, heat, -72, -75, 2, 2, 2.5, 4.1, true);
+    link(plug, door, -86, -64, 1, 3, 14.6, 6.3, true);
+    link(plug, leak, -49, -55, 3, 3, 0, 0.1, true);
+
+    if (location.hash === '#large') {
+      const rooms = ['Living room', 'Hallway', 'Office', 'Kitchen', 'Garage', 'Garden', 'Bedroom', 'Studio'];
+      const extras = rooms.slice(4).map((area, i) => device('a1' + String(i).padStart(14, '0'),
+        area + ' plug', area, 'switch', '0x' + ((20 + 4 * i) << 10).toString(16)));
+      const routers = [hub, hall, desk, plug, ...extras];
+      routers.slice(0, 4).forEach((router, i) => {
+        link(router, extras[i], -62, -58, 3, 3, 0, 0);
+        link(extras[i], extras[(i + 1) % 4], -75, -68, 2, 3, 0, 1);
+      });
+      routers.forEach((parent, i) => {
+        const count = nodes.filter(n => n.parent === parent).length;
+        for (let j = count + 1; j <= 7; j++) {
+          const child = device('b2' + String(i * 10 + j).padStart(14, '0'),
+            rooms[i] + ' sensor ' + j, rooms[i], null,
+            '0x' + (((i + 1) << 12) + j).toString(16), parent);
+          link(parent, child, -52 - (i * 7 + j) % 26, -54 - (i * 7 + j) % 26, 3, 3, 0, 0, true);
+        }
+      });
+    }
+    const routerCount = nodes.filter(n => !n.parent).length;
+    const matterCount = nodes.length - 1;
+    for (const node of nodes) node.children = nodes.filter(n => n.parent === node.id).length;
+
+    if (matterOnly) {
+      // The hub appears only in neighbors' tables. Nobody has read its own side.
+      for (const node of nodes) {
+        Object.assign(node, { otbr: null, border_router: false, routes: {}, children: null });
+      }
+      Object.assign(nodes[0], { name: 'Thread b206', role: 'router', device_id: null });
+      delete hass.devices[hub];
+      for (const edge of links.filter(l => l.a === hub)) {
+        Object.assign(edge, { a_rssi: null, a_lq: null, a_err: null });
+        delete hass.entities[`sensor.link_${hub}_${edge.b}`];
+      }
+    }
+    const border_router = matterOnly ? null : hub;
+    const updated = Math.floor(Date.now() / 1000) - 120;
+    const earlier = updated - 3600, oldest = updated - 18 * 3600;
+    hass.callWS = async ({ updated }) => {
+      const moved = updated === earlier;
+      const saved = structuredClone({ updated, nodes, links, border_router });
+      const patio = saved.nodes.find(n => n.id === door);
+      const connection = saved.links.find(l => l.b === door);
+      if (moved) {
+        patio.parent = hall;
+        patio.rloc16 = '0x2003';
+        connection.a = hall;
+        const radiator = saved.nodes.find(n => n.id === heat);
+        radiator.parent = plug;
+        radiator.rloc16 = '0x4003';
+        saved.links.find(l => l.b === heat).a = plug;
+      }
+      Object.assign(connection, { a_rssi: moved ? -73 : -68, a_lq: 3, a_err: 1.5 });
+      return saved;
+    };
+    hass.states[entity] = { entity_id: entity, state: String(nodes.length), attributes: {
+      snapshots: [earlier, oldest],
+      findings: [{ kind: 'signal_drop', name: 'Kitchen plug', id: plug, peer_name: 'Patio door',
+        peer: door, before: -68, after: -86, since: oldest }],
+      network: 'Willow · Demo', integration_version: '0.9.0', border_router, updated, nodes, links,
+      scan: { status: 'ok', ...(matterOnly
+        ? { source: 'matter', expected: matterCount, responded: matterCount, extended: null }
+        : { source: 'combined', expected: routerCount, responded: routerCount, extended: routerCount,
+          matter_expected: matterCount, matter_responded: matterCount }),
+        last_success: updated, changes: [
+        { kind: 'parent', name: 'Patio door', before: 'Hall light', after: 'Kitchen plug', time: updated - 600 },
+        { kind: 'parent', name: 'Radiator', before: 'Kitchen plug', after: 'Hall light', time: updated - 1800 },
+        { kind: 'parent', name: 'Patio door', before: 'Kitchen plug', after: 'Hall light', time: updated - 5400 },
+        { kind: 'parent', name: 'Radiator', before: 'Hall light', after: 'Kitchen plug', time: updated - 5400 },
+      ] },
+    }};
+    card.setConfig({ entity });
+    card.hass = hass;
+    dark.addEventListener('change', () => card.hass = { ...hass, themes: { darkMode: dark.matches } });
+  </script>
+</body>
+</html>
