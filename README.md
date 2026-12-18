@@ -1,87 +1,113 @@
 # Thread Mesh for Home Assistant
 
-Signal strength for every link in your Thread network, in both directions, read
-straight from the OpenThread Border Router. Works for any Thread device, Matter or
-not; Matter is optional and adds names, measurements and possible relay routers.
+Which router is your door sensor using? Can the router hear it as well as the sensor hears the router? **Thread Mesh** builds a map from Matter devices, an OpenThread Border Router (OTBR), or both. See the signal in each direction, rewind to an earlier scan and use signal sensors in automations.
 
-## How it works
+![Thread Mesh dashboard showing a weak patio door link and an 18 dB drop at the kitchen plug](docs/overview.png)
 
-The [OTBR REST API](https://github.com/openthread/ot-br-posix/blob/main/src/rest/openapi.yaml)
-(`/api/actions`) can send Thread network diagnostic requests to any router:
+**Try it without hardware:** download or clone this repository and open [docs/demo.html](docs/demo.html) in your browser. Select **Rewind** to see the patio door's previous parent. Choose **Back to live → Kitchen plug ↔ Patio door** to compare the two directions, or **Routes → Desk lamp** to compare relays. The demo uses the real card with fictional data. No server or Home Assistant required. Append `#matter` to the file URL and reload to preview a network without OTBR access, or use `#large` to explore 64 devices. [Mobile preview](docs/mobile.png) · [Route walkthrough](docs/routes.gif)
 
-- the border router and each router report their **router neighbors** and
-  **children** with average RSSI and frame error rate;
-- route and child tables add link quality (LQ 0–3) and advertised router path costs;
-- if the Matter integration is loaded, each Matter device's neighbor table adds the
-  RSSI seen from the device's side, plus its Home Assistant name and room. The
-  same read requests the Thread route table for next-hop hints.
+## Which setup do I need?
 
-Every poll queues the tasks, waits for answers, and deletes its tasks and results.
+Use Home Assistant 2026.11 or later and **at least one** of these sources:
 
-## Requirements
+| Your setup | Choose | What you can see |
+| --- | --- | --- |
+| Matter-over-Thread devices paired with Home Assistant, even if a HomePod, Apple TV or another commercial hub provides Thread connectivity | Matter | Devices and neighbors in their reported tables. No OTBR URL, new radio or hub credentials required. |
+| Home Assistant or standalone OTBR with the [diagnostic REST API](https://github.com/openthread/ot-br-posix/blob/main/src/rest/openapi.yaml) | OTBR | Router and child tables, including non-Matter devices where reported. Requires `/node` (or `/api/node`) and `/api/actions` with network diagnostic tasks. |
+| Both on the same Thread network | OTBR with **Also read Matter neighbor tables** enabled | Router diagnostics plus Matter device names, areas, additional measurements and relay hints. |
 
-- Home Assistant 2026.11 or later.
-- An OpenThread Border Router whose REST API includes `/api/actions` (OTBR builds from
-  2025 on). Check with `curl http://<otbr>:8081/api/actions`; it should return `[]`.
-  The API must be reachable from Home Assistant.
+**Matter mode reads devices, not the commercial hub.** A hub alone, Wi-Fi Matter devices or devices paired only with another ecosystem aren't enough. [Share Matter-over-Thread devices with Home Assistant](https://www.home-assistant.io/integrations/matter/) first. A radio brand alone doesn't determine compatibility: a SONOFF dongle in Zigbee mode, for example, isn't a Thread border router.
+
+The [built-in Matter Server map](https://www.home-assistant.io/blog/2026/06/23/the-matter-upgrade-youve-been-waiting-for/) also uses commissioned devices. Thread Mesh adds directional signal history, Rewind, alerts and optional OTBR data. A dash means a measurement wasn't reported, not a weak signal. **Routes to the border router and the router outage preview require an identified border router.** A Thread leader isn't necessarily a border router.
+
+**Beta coverage:** Combined scans have been verified on a physical OTBR network with IKEA devices. The 64-device network and Matter-only setup have been tested with simulated sources, not with commercial hubs. See the [hardware compatibility matrix](docs/compatibility.md) for results and gaps.
 
 ## Install
 
-Add this repository to HACS as a custom integration repository, install
-**Thread Mesh**, restart, then add the integration. The border router URL is
-prefilled from the OTBR integration when there is one.
+[![Open the repository in the Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=kralonur&repository=thread-mesh&category=integration)
+[![Start setup](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=thread_mesh)
 
-## Entities
-
-- **Thread devices**: node count. Its attributes hold the whole graph for the card.
-- **Thread signal**, one per device: the weaker direction of a child's link to its
-  parent, or a router's weakest router link. Matter devices get it on their existing
-  device; others get a device of their own.
-- **Signal from …** (optional, *Signal sensor for every link direction* in the
-  options): one RSSI sensor per direction of every link, on the receiving device, with
-  link quality and frame error rate as attributes. Gives each link its own history.
-
-## Card
-
-The card is loaded automatically.
+1. In **Settings → Marketplace**, choose **Add from link** and enter `https://github.com/kralonur/thread-mesh`. Select **Integration**, not dashboard card. If using HACS, add the same URL as a custom integration repository. For manual installation, copy `custom_components/thread_mesh` into your configuration's `custom_components` folder.
+2. Install **Thread Mesh**, restart Home Assistant and open **Settings → Devices & services → Add integration → Thread Mesh**.
+3. Choose a detected network or OTBR. For **Matter**, confirm the polling interval. For **OTBR**, confirm the prefilled base URL or use **Manual OTBR URL** (usually `http://<otbr-host>:8081`). If nothing is detected, setup opens the manual form. Don't append `/api` or expose the REST API to the internet.
+4. Reload the browser. Add **Thread Mesh Diagnostics** to a dashboard or use the following manual card. The integration loads the JavaScript automatically.
 
 ```yaml
-type: custom:thread-mesh-card
+type: custom:thread-mesh-diagnostics-card
 ```
 
-The card finds the network sensor automatically. Set `entity` to choose a specific
-network or `title` to change the heading.
+The card finds a network sensor automatically. For multiple networks, add the integration once per network and set `entity` on each card to its **Thread devices** sensor. Set `title` to change the heading. Thread Mesh separates networks by extended PAN ID, not name or router ID. Existing OTBR entries keep their sensor IDs.
 
-- Switch the map between **Signal** (weaker RSSI), **Quality** (lower LQ, 0–3)
-  and **Errors** (higher frame error rate). Dashed lines connect children to
-  parents. A dash instead of a reading means neither end reported that metric.
-- Select **Routes** and a device to trace an estimated path **to** or **from**
-  the border router. Select an alternative to highlight it without changing the
-  network. Arrows show direction; numbers are hop costs. Children use their parent;
-  the cost shown covers only the router-to-router part of the path.
-- Select a device to see its address, role, neighbors and signal history.
-  Select a link to see what each end receives. **At A** means A is the receiver.
-  With directional sensors enabled, each **History** button opens that receiver's
-  Home Assistant graph. One-sided links can have just one graph.
-- **Needs attention** flags diagnostic failures, offline devices, signals below
-  −80 dBm, LQ below 2, and frame error rates of 20% or more. These are indicators,
-  not proof that traffic is using a particular link.
-- Search **Links** or **Devices** by name, area, role or address. Use **Issues only**
-  to narrow the list. Zoom in and drag or scroll to explore a larger network.
-- **Refresh** requests a new poll from the integration. It can take up to
-  100 seconds while the border router waits for replies.
+**Upgrading from 0.5 or earlier?** Change `custom:thread-mesh-card` to `custom:thread-mesh-diagnostics-card` in existing dashboards. The old tag belongs to [another card](https://github.com/IvanAlekseev/thread-mesh-card). Your integration and sensor IDs are unchanged.
 
-### Reading a route
+## Troubleshoot a device
 
-The card uses each router's two-way link quality (LQ 3 → cost 1, 2 → 2, 1 → 4;
-LQ 0 is unusable). It checks totals against advertised costs when available.
-For example, a direct link of cost 2 ties two excellent links costing 1 each.
-[OpenThread](https://github.com/openthread/openthread/blob/main/src/core/thread/router_table.cpp)
-prefers the direct link in that case. **Matter relay** marks a possible next hop,
-not proof that packets went through it. Missing or inconsistent diagnostics can
-leave the preferred route unknown. The card does not capture packets.
+- **Start with Needs attention.** It flags missing diagnostics, devices offline in Matter, signals below −80 dBm, link quality below 2, frame errors of 20% or more, and differences of at least 15 dB between receivers. These are troubleshooting clues, not proof that a link is carrying traffic or failing.
+- **Select a link.** *At A* means A is the receiver. The map shows the weaker RSSI, lower quality (0–3) or higher error rate among available readings. Dashed lines join children to parents. Use **Issues only** or search by name, area, role or address.
+- **Navigate a large map.** Above 12 devices, the overview uses compact icons. Select a device to isolate its connections, a link to see both ends, or a route to follow the hops in order. **Show full map** restores the overview. The searchable table always covers the whole network.
+- **Check Recent changes.** The card shows the last 20 observations of new or missing devices and parent changes in 24 hours. Partial and failed scans don't generate changes or alerts. A missing observation doesn't prove a device left the network.
+- **Select a router → What if this router goes offline?** The card removes it from a copy of the connectivity calculation and shows children needing a parent and routers losing their known path. Only router links with positive quality in both directions count. This doesn't change the network or predict how it will reconnect.
 
-## Credits
+### Rewind and Network Doctor
 
-Inspired by [ha-thread-rssi](https://github.com/thomaswitt/ha-thread-rssi), which reads
-neighbor tables over Matter.
+Select **Rewind** when an earlier complete scan is available. In Matter-only mode, complete means all known matching Matter devices returned neighbor tables, **not** that the map covers every network device. With OTBR, router diagnostics determine completeness; optional Matter coverage is shown separately. Pick a time to explore that map, including its route tables. **Saved scan → live** lists changes in devices, links, parents and signal shifts of at least 10 dB at the same receiver from the same sender. Comparisons pause while the live scan is incomplete.
+
+**Network Doctor** shows the evidence and a suggested check for each finding. Select a finding to inspect the device or link.
+
+| Finding | Trigger |
+| --- | --- |
+| `signal_drop` | A direction measured in both the oldest retained scan and the latest scan has dropped at least 10 dB and is now below −80 dBm. |
+| `parent_switches` | At least three observed parent changes in 24 hours. Both parents must be known. |
+| `intermittent` | A device is visible again after at least two separate disappearances in 24 hours. |
+
+History survives restarts. Each complete scan saves the latest two maps, the first complete map per UTC hour within the past 24 hours and up to 500 changes from that window. This local Home Assistant storage includes device names and addresses. Switching Matter reads on or off resets history to avoid comparing different sources. Removing the integration deletes its history.
+
+### Automations
+
+Use the Home Assistant event trigger `thread_mesh_change` for each `seen`, `missing` or `parent` observation, or `thread_mesh_alert` when a finding first appears. An active finding doesn't fire again on every scan. Both events include `entry_id`, `kind`, `id` (extended address), `name` and `time` (Unix seconds). Filter by `entry_id` for a specific network. Example automation:
+
+```yaml
+alias: Notify me about Thread signal drops
+triggers:
+  - trigger: event
+    event_type: thread_mesh_alert
+    event_data:
+      kind: signal_drop
+actions:
+  - action: persistent_notification.create
+    data:
+      title: Thread signal drop
+      message: >-
+        {{ trigger.event.data.name }} hears {{ trigger.event.data.peer_name }}
+        at {{ trigger.event.data.after }} dBm, down from {{ trigger.event.data.before }} dBm.
+```
+
+### Compare routes
+
+![Selecting a weak link and comparing two estimated routes to and from the border router](docs/routes.gif)
+
+Select **Routes**, a device, then **To border router** or **From border router**. Arrows show direction. The cost covers only the router-to-router portion; children use their parent. Select another path to compare it without changing the network.
+
+- **Reported next hop** comes from the router's [Enhanced Route table](https://github.com/openthread/openthread/blob/main/include/openthread/netdiag.h). When a direct link exists, the reported relay is an **alternate**. Its onward cost excludes the first hop. **Matter relay** is a separate hint.
+- **Estimated path** uses two-way link quality (3 → cost 1, 2 → 2, 1 → 4, 0 → unusable). [OpenThread](https://github.com/openthread/openthread/blob/main/src/core/thread/router_table.cpp) prefers the direct path on a tie. Missing or inconsistent routing data can leave the preferred path unknown. These are not packet traces.
+
+## Sensors and polling
+
+| Sensor | Reading |
+| --- | --- |
+| Thread devices | Observed node count, with `nodes`, `links`, `scan`, `snapshots` (timestamps) and `findings` attributes for the card. A failed diagnostic scan gives an unknown count, not zero. |
+| Thread signal | Per device, the weaker available direction to its parent, or the weakest router link for a router. |
+| Signal from … | Optional RSSI sensor on each receiver, with link quality and frame error rate attributes. Enable **Signal sensor for every link direction** for per-link Home Assistant history. |
+
+New installations poll every **10 minutes**. Live Matter reads can affect battery life. Increase the interval or disable **Also read Matter neighbor tables** for OTBR-only scans. Use **Refresh** for a one-off check. A scan has a 100-second diagnostic budget, plus request and cleanup time. When using OTBR, routers with incomplete replies get one individual retry without optional vendor fields. The integration queues diagnostic tasks and attempts to delete its own results and tasks afterward.
+
+## If the map looks incomplete
+
+- **Matter network missing:** discovery uses the cached Thread interface address and extended PAN ID from Home Assistant's loaded Matter integrations. Devices without these values are excluded rather than assigned by name. Verify that the device is paired with Home Assistant, online and using Thread. Check that the Matter integration has finished loading, then reopen setup.
+- **Partial Matter scan:** one or more selected devices didn't return a neighbor table. Sleeping, offline or unsupported devices may limit coverage. Thread Mesh doesn't save partial maps for change detection. When a configured OTBR is unreachable or reports another network, matching Matter readings can still be shown as a partial view.
+- **OTBR setup fails:** from the Home Assistant network, check the [OTBR JSON:API](https://github.com/openthread/ot-br-posix/blob/main/src/rest/README.md) with `curl -H 'Accept: application/vnd.api+json' http://<otbr-host>:8081/api/actions`. Expect a JSON object with a `data` array, possibly empty. A working `/api/node` alone does not establish support for diagnostic tasks.
+- **OTBR scan failed:** compare `/node` and `/api/node` from the Home Assistant network. Some builds cache a pre-attachment address in `/api/node`. Thread Mesh prefers the live `/node` address and falls back to `/api/node` when needed. If a reverse proxy is in use, allow Home Assistant to reach both paths.
+- **Partial OTBR scan:** the border router's route table sets the expected count, including itself. A complete scan requires each expected router to return a route table and at least one extended table (`children` or `routerNeighbors`). This doesn't guarantee every child or measurement is visible. Check the OTBR build and retry before moving devices.
+- **No reported next hop:** the integration probes Enhanced Route separately. Reload the integration to retry the probe after a firmware upgrade or transient failure.
+- **Share a result or report a bug:** in the card's live overview, scroll to **Compatibility report → Copy report**. It includes software versions and scan counts, not names or addresses. Review the text and use the [hardware report](https://github.com/kralonur/thread-mesh/issues/new?template=compatibility.yml) or [bug report](https://github.com/kralonur/thread-mesh/issues/new?template=bug.yml). Copying does not send anything.
+- **Need more detail?** Use **Settings → Devices & services → Thread Mesh → ⋮ → Download diagnostics**. Thread Mesh exports options and aggregate counts. Check the full file for Home Assistant metadata before sharing. Redact screenshots and event data. Never post Thread credentials or a raw operational dataset.

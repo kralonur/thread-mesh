@@ -1,0 +1,41 @@
+name: Hardware compatibility
+description: Share a working, partial or unsupported setup for the hardware matrix.
+title: "[Compatibility] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Omit private names, URLs, addresses, credentials and Thread datasets.
+        Working setups and failed discovery are both useful.
+  - type: input
+    id: hardware
+    attributes:
+      label: Hub or OTBR hardware
+      description: Include the exact model, radio firmware and OTBR build if known.
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Source used
+      options:
+        - Matter only
+        - OTBR only
+        - OTBR + Matter
+        - Setup did not complete
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Versions and scan coverage
+      description: Paste the reviewed text from Compatibility report → Copy report in the live overview. If unavailable, enter the Thread Mesh and Home Assistant versions manually.
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: What worked or failed?
+      description: Which sources appeared in setup? Which device models returned measurements? Mention any missing features or incomplete scans.
+    validations:
+      required: true

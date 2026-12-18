@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a problem with setup, scans, sensors or the dashboard.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not post access tokens, pairing codes, operational datasets or raw network responses.
+        Redact device and network names, URLs and addresses from errors and screenshots.
+  - type: textarea
+    id: symptoms
+    attributes:
+      label: Expected and actual behavior
+      description: Include any error message after removing private details.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include how often the issue occurs and whether it began after an upgrade.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setup and versions
+      description: Paste the reviewed Compatibility report from the live overview, or list Home Assistant and Thread Mesh versions and scan source. Include hub or OTBR model and browser when relevant.
+    validations:
+      required: true
