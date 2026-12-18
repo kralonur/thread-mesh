@@ -78,13 +78,24 @@ The [built-in Matter Server map](https://www.home-assistant.io/blog/2026/06/23/t
 1. In **Settings → Marketplace**, choose **Add from link** and enter `https://github.com/kralonur/thread-mesh`. Select **Integration**, not dashboard card. If using HACS, add the same URL as a custom integration repository. For manual installation, copy `custom_components/thread_mesh` into your configuration's `custom_components` folder.
 2. Install **Thread Mesh**, restart Home Assistant and open **Settings → Devices & services → Add integration → Thread Mesh**.
 3. Choose a detected network or OTBR. For **Matter**, confirm the polling interval. For **OTBR**, confirm the prefilled base URL or use **Manual OTBR URL** (usually `http://<otbr-host>:8081`). If nothing is detected, setup opens the manual form. Don't append `/api` or expose the REST API to the internet.
-4. Reload the browser. Add **Thread Mesh Diagnostics** to a dashboard or use the following manual card. The integration loads the JavaScript automatically.
+4. Leave **Create Thread Mesh dashboard** on and finish setup. **Refresh the page once** to load the card, then open **Thread Mesh** in the sidebar.
+
+**Already installed?** Go to **Settings → Devices & services → Thread Mesh**, select the **Configure** gear next to your network, turn on **Create Thread Mesh dashboard** and submit. Upgrading alone doesn't add a dashboard.
+
+Each network gets a full-width dashboard linked to its **Thread devices** sensor. Thread Mesh creates it once. Restarts won't undo your edits or bring back a deleted dashboard. If you uninstall the integration, you can remove the dashboard separately under **Settings → Dashboards**.
+
+<details>
+<summary><strong>Prefer to add the card to an existing dashboard?</strong></summary>
+
+Turn off **Create Thread Mesh dashboard** during setup. Refresh the page, then choose **Add card → Thread Mesh Diagnostics** or use this manual card. No separate dashboard resource is needed.
 
 ```yaml
 type: custom:thread-mesh-diagnostics-card
 ```
 
 The card finds a network sensor automatically. For multiple networks, add the integration once per network and set `entity` on each card to its **Thread devices** sensor. Set `title` to change the heading. Thread Mesh separates networks by extended PAN ID, not name or router ID. Existing OTBR entries keep their sensor IDs.
+
+</details>
 
 <details>
 <summary><strong>Upgrading from 0.5 or earlier?</strong></summary>
@@ -154,6 +165,7 @@ New installations poll every **10 minutes**. Live Matter reads can affect batter
 
 ## Troubleshooting
 
+- **Dashboard shows a configuration error after setup:** refresh the page to load the new card. If automatic dashboard creation isn't offered, add **Thread Mesh Diagnostics** to an existing dashboard.
 - **Matter network missing:** discovery uses the cached Thread interface address and extended PAN ID from Home Assistant's loaded Matter integrations. Devices without these values are excluded rather than assigned by name. Verify that the device is paired with Home Assistant, online and using Thread. Check that the Matter integration has finished loading, then reopen setup.
 - **Partial Matter scan:** one or more selected devices didn't return a neighbor table. Sleeping, offline or unsupported devices may limit coverage. Thread Mesh doesn't save partial maps for change detection. When a configured OTBR is unreachable or reports another network, matching Matter readings can still be shown as a partial view.
 - **OTBR setup fails:** from the Home Assistant network, check the [OTBR JSON:API](https://github.com/openthread/ot-br-posix/blob/main/src/rest/README.md) with `curl -H 'Accept: application/vnd.api+json' http://<otbr-host>:8081/api/actions`. Expect a JSON object with a `data` array, possibly empty. A working `/api/node` alone does not establish support for diagnostic tasks.

@@ -15,14 +15,20 @@
           "url": "OTBR base URL (usually http://host:8081)",
           "interval": "Polling interval",
           "matter": "Also read Matter neighbor tables",
-          "link_sensors": "Signal sensor for every link direction"
+          "link_sensors": "Signal sensor for every link direction",
+          "create_dashboard": "Create Thread Mesh dashboard"
         },
         "data_description": {
           "matter": "Reading Matter devices on every scan can shorten battery life, especially at short polling intervals.",
           "link_sensors": "Adds one RSSI sensor per direction of every link, so each link has its own history.",
-          "url": "If no Matter network was detected, check that Matter is loaded and that your Thread devices report their extended PAN ID."
+          "url": "If no Matter network was detected, check that Matter is loaded and that your Thread devices report their extended PAN ID.",
+          "create_dashboard": "Add a full-width map of this network to the sidebar. You can edit or delete it later under Settings → Dashboards."
         }
       }
+    },
+    "create_entry": {
+      "dashboard": "Finish setup, then refresh this page once to load the card. Open **Thread Mesh** in the sidebar.",
+      "manual": "Refresh your browser, then add **Thread Mesh Diagnostics** to a dashboard."
     },
     "error": {
       "cannot_connect": "Could not reach the border router REST API at this URL.",
@@ -35,16 +41,21 @@
     }
   },
   "options": {
+    "error": {
+      "dashboard_failed": "Couldn't create the dashboard. Check that the Thread devices sensor is enabled, or add the Thread Mesh Diagnostics card manually."
+    },
     "step": {
       "init": {
         "data": {
           "interval": "Polling interval",
           "matter": "Also read Matter neighbor tables",
-          "link_sensors": "Signal sensor for every link direction"
+          "link_sensors": "Signal sensor for every link direction",
+          "create_dashboard": "Create Thread Mesh dashboard"
         },
         "data_description": {
           "matter": "Reading Matter devices on every scan can shorten battery life, especially at short polling intervals.",
-          "link_sensors": "Adds one RSSI sensor per direction of every link, so each link has its own history."
+          "link_sensors": "Adds one RSSI sensor per direction of every link, so each link has its own history.",
+          "create_dashboard": "Add a full-width map of this network to the sidebar once. Existing dashboards won't change."
         }
       }
     }

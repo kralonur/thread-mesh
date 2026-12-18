@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import web
 from homeassistant import bootstrap, loader
+from homeassistant.components import frontend, lovelace
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
@@ -148,6 +149,26 @@ def matter_node(node_id, address, pan, rloc=0xE803):
     return Mock(node_id=node_id, available=True, node_data=Mock(attributes=attrs))
 
 
+async def check_dashboard(hass, path, entry):
+    """Check the sidebar and the actual saved Lovelace configuration."""
+    dashboard = hass.data[lovelace.LOVELACE_DATA].dashboards[path]
+    assert frontend.async_panel_exists(hass, path)
+    assert dashboard.config["show_in_sidebar"] and dashboard.config["icon"] == "mdi:graph-outline"
+    assert dashboard.mode == "storage"
+    config = await dashboard.async_load(False)
+    [view] = config["views"]
+    assert view["type"] == "panel"
+    [card] = view["cards"]
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", "thread_mesh", f"{entry.unique_id}_network"
+    )
+    assert entity_id and card == {
+        "type": "custom:thread-mesh-diagnostics-card",
+        "entity": entity_id,
+    }
+    return dashboard
+
+
 async def check_matter(hass, url):
     """Two fabrics and same-named networks with overlapping short addresses."""
     from custom_components.thread_mesh.diagnostics import async_get_config_entry_diagnostics
@@ -191,7 +212,7 @@ async def check_matter(hass, url):
         assert result["step_id"] == "setup", result
         fields = {str(key) for key in result["data_schema"].schema}
         if source.startswith("matter:"):
-            assert fields == {"interval", "link_sensors"}
+            assert fields == {"interval", "link_sensors", "create_dashboard"}
         else:
             assert "url" in fields
         result = await flow.async_configure(
@@ -205,13 +226,37 @@ async def check_matter(hass, url):
         patch.object(type(hass.config_entries), "async_entries", side_effect=configured),
     ):
         source = f"matter:{pan:016x}"
-        result = await create(source)
+        result = await create(source, create_dashboard=False)
         assert result["type"] == "create_entry", result
         entry = result["result"]
         assert "url" not in entry.data
-        opt = await hass.config_entries.options.async_init(entry.entry_id)
-        assert {str(key) for key in opt["data_schema"].schema} == {"interval", "link_sensors"}
-        hass.config_entries.options.async_abort(opt["flow_id"])
+        # Opting out leaves existing dashboards alone. Configure adds one later
+        # without changing polling options or starting another Matter scan.
+        dashboards = hass.data[lovelace.LOVELACE_DATA].dashboards
+        assert "thread-mesh-2" not in dashboards
+        options = hass.config_entries.options
+        opt = await options.async_init(entry.entry_id)
+        fields = {str(key): key for key in opt["data_schema"].schema}
+        assert set(fields) == {"interval", "link_sensors", "create_dashboard"}
+        assert fields["create_dashboard"].default() is False
+        # A failed save should not leave an empty panel or prevent a retry.
+        with (
+            patch.object(lovelace.dashboard.LovelaceStorage, "async_save", side_effect=OSError),
+            patch("custom_components.thread_mesh.dashboard._LOGGER.exception") as logged,
+        ):
+            failed = await options.async_configure(opt["flow_id"], {"create_dashboard": True})
+            assert failed["errors"] == {"base": "dashboard_failed"}
+            logged.assert_called_once()
+        assert "thread-mesh-2" not in dashboards
+        assert not frontend.async_panel_exists(hass, "thread-mesh-2")
+        result = await options.async_configure(opt["flow_id"], {"create_dashboard": True})
+        assert result["type"] == "create_entry", result
+        await hass.async_block_till_done()
+        assert "create_dashboard" not in entry.options
+        await check_dashboard(hass, "thread-mesh-2", entry)
+        opt = await options.async_init(entry.entry_id)
+        assert "create_dashboard" not in opt["data_schema"].schema
+        options.async_abort(opt["flow_id"])
         assert not foreign.read_attribute.called
         assert client.read_attribute.await_count == 2
         coord = entry.runtime_data
@@ -231,6 +276,8 @@ async def check_matter(hass, url):
         call_count = client.read_attribute.await_count
         foreign.read_attribute.return_value = {"0/53/4": 7, "0/53/7": []}
         separate = (await create("matter:0000000000000007"))["result"]
+        await check_dashboard(hass, "thread-mesh-3", separate)
+        await check_dashboard(hass, "thread-mesh-2", entry)
         assert set(separate.runtime_data.data.nodes) == {"0123456789abcdef"}
         assert client.read_attribute.await_count == call_count
         assert foreign.read_attribute.await_count == 1
@@ -293,7 +340,10 @@ async def check_matter(hass, url):
             }
 
         client.read_attribute.side_effect = table
+        # Reinstalling the same network should recognize its existing card.
         large = (await create(source, link_sensors=True))["result"]
+        await check_dashboard(hass, "thread-mesh-2", large)
+        assert "thread-mesh-4" not in dashboards
         coord = large.runtime_data
         assert 1 < peak <= 6
         assert coord.data.scan["responded"] == 64 and len(coord.data.links) == 84
@@ -358,10 +408,19 @@ async def main() -> None:
         hass.config.skip_pip = True
         assert await bootstrap.async_from_config_dict({"frontend": {}}, hass)
         await hass.async_start()
+        # Manual setup remains usable if Core no longer exposes its collection.
+        with patch.dict(hass.data["websocket_api"], {"lovelace/dashboards/list": None}):
+            flow = hass.config_entries.flow
+            manual = await flow.async_init("thread_mesh", context={"source": "user"})
+            assert "create_dashboard" not in manual["data_schema"].schema
+            flow.async_abort(manual["flow_id"])
+
         result = await hass.config_entries.flow.async_init(
             "thread_mesh", context={"source": "user"}
         )
         assert result["type"] == "form", result
+        fields = {str(key): key for key in result["data_schema"].schema}
+        assert fields["create_dashboard"].default() is True
         settings = {
             "url": f"http://127.0.0.1:{port}/",
             "interval": 5,
@@ -379,12 +438,16 @@ async def main() -> None:
         app.state["collection"] = "ok"
         result = await hass.config_entries.flow.async_configure(result["flow_id"], settings)
         assert result["type"] == "create_entry", result
-        assert result["title"] == "test-net"
+        assert result["title"] == "test-net" and result["description"] == "dashboard"
         await hass.async_block_till_done()
 
         states = {s.entity_id: s for s in hass.states.async_all("sensor")}
         network = next(s for s in states.values() if "nodes" in s.attributes)
         assert network.state == "6", network.state
+        dashboard = await check_dashboard(hass, "thread-mesh", result["result"])
+        assert dashboard.config["title"] == "Thread Mesh"
+        custom = {"views": [{"title": "Keep this view", "cards": []}]}
+        await dashboard.async_save(custom)
         manifest = ROOT / "custom_components/thread_mesh/manifest.json"
         assert (
             network.attributes["integration_version"] == json.loads(manifest.read_text())["version"]
@@ -577,7 +640,10 @@ async def main() -> None:
         await hass.config_entries.async_remove(entry.entry_id)
         await hass.async_block_till_done()
         assert not path.exists()
+        assert await dashboard.async_load(False) == custom
+        assert not frontend.async_panel_exists(hass, "thread-mesh-2")
         await check_matter(hass, settings["url"])
+        assert await dashboard.async_load(False) == custom
         print("smoke ok:", network.state, child.state, heard.entity_id, heard.state)
         await hass.async_stop(force=True)
     await runner.cleanup()

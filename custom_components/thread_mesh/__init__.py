@@ -4,7 +4,7 @@ from pathlib import Path
 
 import probatio
 from homeassistant.auth.permissions.const import POLICY_READ
-from homeassistant.components import frontend, websocket_api
+from homeassistant.components import frontend, persistent_notification, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import Platform
@@ -14,8 +14,9 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
-from .const import DOMAIN
+from .const import CONF_CREATE_DASHBOARD, DOMAIN
 from .coordinator import MeshCoordinator, history_store
+from .dashboard import async_create_dashboard
 from .history import DAY
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -38,6 +39,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry[MeshCoordina
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if CONF_CREATE_DASHBOARD in entry.options:
+        # One-shot request: never recreate a deleted dashboard on reload.
+        options = dict(entry.options)
+        if options.pop(CONF_CREATE_DASHBOARD) and not await async_create_dashboard(hass, entry):
+            persistent_notification.async_create(
+                hass,
+                "Your network is configured, but the dashboard couldn't be created. "
+                "Retry in Thread Mesh → Configure or add the Thread Mesh Diagnostics card manually.",
+                title="Thread Mesh",
+            )
+        hass.config_entries.async_update_entry(entry, options=options)
     return True
 
 
