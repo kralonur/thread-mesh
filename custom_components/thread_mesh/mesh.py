@@ -190,13 +190,29 @@ class Mesh:
             self._side(ext, next_ext, side, child=False)
 
         own_id = node.router_id
-        for route in (diag.get("route") or {}).get("routeData") or ():
+        basic = (diag.get("route") or {}).get("routeData") or ()
+        for route in [*basic, *(diag.get("enhancedRoute") or ())]:
+            if not isinstance(route, dict) or route.get("isSelf"):
+                continue
             rid = route.get("routeId")
             if type(rid) is not int or not 0 <= rid < 63 or rid == own_id:
                 continue
+            entry = node.routes.setdefault(rid, {})
+            # Enhanced Route's next hop is an alternate when a direct link exists.
+            # Its cost excludes the first hop, unlike the basic Route total.
+            if type(direct := route.get("hasLink")) is bool:
+                entry["direct"] = direct
+                hop = route.get("nextHop")
+                if type(hop) is int and 0 <= hop < 63 and hop not in (rid, own_id):
+                    entry["next_hop"] = hop
+                    onward = route.get("nextHopCost")
+                    if type(onward) is int and 0 < onward <= 127:
+                        entry["next_cost"] = onward
+                if not direct:
+                    entry["lq"] = 0
+                    continue
             lq_in = _lq(route.get("linkQualityIn"))
             lq_out = _lq(route.get("linkQualityOut"))
-            entry = node.routes.setdefault(rid, {})
             cost = route.get("routeCost")
             if type(cost) is int and 0 <= cost <= 127:
                 entry["cost"] = cost  # Zero means unreachable, not free.
@@ -237,12 +253,14 @@ class Mesh:
             lq_in, lq_out = _lq(route.get("5")), _lq(route.get("6"))
             if route.get("9") is True and lq_in is not None and lq_out is not None:
                 entry.setdefault("lq", min(lq_in, lq_out))
-        child_role = info.role in ("sleepy", "end_device")
+        child_role = info.role in ("sleepy", "end_device", "reed")
         for entry in info.neighbors or ():
             address = entry.get("0")
             if type(address) is not int or not 0 <= address < 1 << 64:
                 continue
             peer = f"{address:016x}"
+            if peer == info.ext:
+                continue
             pnode = self.node(peer)
             self._set_rloc(pnode, parse_rloc(entry.get("2")))
             is_child = bool(entry.get("13"))

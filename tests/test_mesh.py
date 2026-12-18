@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components" / "thread_mesh"))
 
-from mesh import MatterInfo, Mesh, serialize  # noqa: E402
+from history import topology_changes  # noqa: E402
+from mesh import MatterInfo, Mesh, Node, serialize  # noqa: E402
 
 BR = "0200000000000005"
 R1, R2, R3 = "8200000000000011", "8200000000000012", "8200000000000013"
@@ -136,6 +137,42 @@ class MeshTest(unittest.TestCase):
         )
         self.assertFalse(any({link.a, link.b} == {R3, R2} for link in links))
 
+    def test_enhanced_routes_are_separate_from_total_cost_and_matter_hints(self):
+        mesh = Mesh()
+        mesh.add_otbr(BR_DIAG, border_router=True, leader_router_id=58)
+        enhanced = [
+            {"routeId": 58, "isSelf": True},
+            {
+                "routeId": 49,
+                "isSelf": False,
+                "hasLink": True,
+                "linkQualityIn": 2,
+                "linkQualityOut": 3,
+                "nextHop": 23,
+                "nextHopCost": 1,
+            },
+            {"routeId": 9, "hasLink": False, "nextHop": 0, "nextHopCost": 2},
+            {"routeId": 10, "hasLink": False, "nextHop": 63},
+            {"routeId": 11, "hasLink": False, "nextHop": 58},
+        ]
+        mesh.add_otbr(
+            {"extAddress": BR, "enhancedRoute": enhanced},
+            border_router=True,
+            leader_router_id=58,
+        )
+        table = [{"2": 49, "3": 45, "8": True}]
+        mesh.add_matter(MatterInfo(BR, "Gateway", None, 0xE800, "leader", [], "ok", table))
+        nodes, links = mesh.build()
+        routes = next(n["routes"] for n in serialize(nodes, links)["nodes"] if n["id"] == BR)
+        self.assertNotIn("58", routes)
+        self.assertEqual(
+            routes["49"],
+            {"cost": 2, "lq": 2, "direct": True, "next_hop": 23, "next_cost": 1, "via": 45},
+        )
+        self.assertEqual(routes["9"], {"direct": False, "lq": 0, "next_hop": 0, "next_cost": 2})
+        self.assertNotIn("next_hop", routes["10"])
+        self.assertNotIn("next_hop", routes["11"])
+
     def test_matter_adds_names_and_reverse_rssi(self):
         neighbor = {"0": int(BR, 16), "2": 0xE800, "5": 3, "6": -68, "8": 1, "13": False}
         info = MatterInfo(C1, "Hall sensor", "dev1", 0xE803, "sleepy", [neighbor], "ok")
@@ -145,6 +182,17 @@ class MeshTest(unittest.TestCase):
         self.assertEqual(link.sides[C1].rssi, -68)
         self.assertEqual(link.sides[BR].rssi, -71)
         self.assertEqual(link.sides[C1].source, "matter")
+
+    def test_matter_only_child_without_known_border(self):
+        mesh = Mesh()
+        neighbor = {"0": int(R2, 16), "2": 0xB400, "5": 3, "6": -72}
+        mesh.add_matter(MatterInfo(C1, "Button", None, 0xB401, "reed", [neighbor], "ok"))
+        nodes, links = mesh.build()
+        self.assertEqual(nodes[C1].parent, R2)
+        self.assertFalse(any(n.border_router for n in nodes.values()))
+        self.assertTrue(links[0].child)
+        self.assertEqual(links[0].sides[C1].rssi, -72)
+        self.assertNotIn(R2, links[0].sides)
 
     def test_offline_matter_node_without_otbr_data(self):
         info = MatterInfo("00000000000000aa", "Valve", None, None, "sleepy", None, "error")
@@ -156,6 +204,32 @@ class MeshTest(unittest.TestCase):
         info = MatterInfo("00000000000000bb", "Plug child", None, 0xB401, "end_device", None, "ok")
         nodes, _ = self.build(info)
         self.assertEqual(nodes["00000000000000bb"].parent, R2)
+
+    def test_topology_changes_compare_known_parents_not_renames(self):
+        previous, _ = self.build()
+        current, _ = self.build()
+        current[C1].name = "Lock"
+        current[C1].parent = R2
+        current[C2].parent = None
+        del current[R1]
+        current["new"] = Node("new", name="Lamp")
+        self.assertCountEqual(
+            topology_changes(
+                {n["id"]: n for n in serialize(previous, [])["nodes"]},
+                {n["id"]: n for n in serialize(current, [])["nodes"]},
+            ),
+            [
+                {
+                    "kind": "parent",
+                    "id": C1,
+                    "name": "Lock",
+                    "before": "Border router",
+                    "after": "Thread 0012",
+                },
+                {"kind": "seen", "id": "new", "name": "Lamp"},
+                {"kind": "missing", "id": R1, "name": "Thread 0011"},
+            ],
+        )
 
     def test_serialize(self):
         nodes, links = self.build()
