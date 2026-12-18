@@ -13,7 +13,16 @@
   <a href="#troubleshooting">Troubleshooting</a>
 </p>
 
-![Thread Mesh dashboard showing the patio door connected to the kitchen plug, with the weakest link highlighted in amber](docs/overview.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/overview-dark.png">
+  <img src="docs/overview.png" alt="Thread Mesh dashboard showing the patio door connected to the kitchen plug, with the weakest link highlighted in amber">
+</picture>
+
+<p align="center">
+  <a href="docs/overview.png">Light mode</a> ·
+  <a href="docs/overview-dark.png">Dark mode</a> ·
+  <a href="docs/mobile.png">Mobile</a>
+</p>
 
 **Why is the patio door sensor unreliable?** In the example above, the door hears the kitchen plug at **−64 dBm**, but the plug hears the door at just **−86 dBm**. That’s a 22 dB gap on the same link. Network Doctor shows that the signal at the plug dropped **18 dB** since the earlier scan. Use Rewind to check whether the door changed parents.
 
